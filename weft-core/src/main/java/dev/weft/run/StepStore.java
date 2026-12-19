@@ -152,6 +152,47 @@ public class StepStore {
                 .update();
     }
 
+    /**
+     * Locks the failed step (if any) for a failed run. Returns empty when the run failed
+     * without a failed step (for example a condition evaluation error). Always call this
+     * before locking the run row to preserve the step_runs -> runs lock order.
+     */
+    public Optional<StepRow> findFailedByRunIdForUpdate(UUID runId) {
+        return jdbc.sql("""
+                        SELECT * FROM step_runs
+                         WHERE run_id = ? AND status = 'FAILED'
+                         ORDER BY step_index
+                         LIMIT 1
+                         FOR UPDATE
+                        """)
+                .param(runId)
+                .query(mapper)
+                .optional();
+    }
+
+    /**
+     * Re-queues a terminally failed step for a manual retry. The attempt counter is kept
+     * (it is the fencing token and never resets); fresh attempt budget is granted by
+     * raising max_attempts. Prior output, error, approval round and lease are cleared.
+     */
+    public void requeueAfterManualRetry(UUID stepId, int maxAttempts) {
+        jdbc.sql("""
+                        UPDATE step_runs
+                           SET status = 'QUEUED', scheduled_at = now(), max_attempts = ?,
+                               lease_owner = NULL, lease_expires_at = NULL,
+                               started_at = NULL, finished_at = NULL, duration_ms = NULL,
+                               output = NULL, error = NULL,
+                               approval_prompt = NULL, approval_expires_at = NULL,
+                               approved_by = NULL, decided_at = NULL,
+                               llm_model = NULL, llm_prompt_tokens = NULL, llm_completion_tokens = NULL,
+                               llm_cost_micros = NULL,
+                               updated_at = now()
+                         WHERE id = ?
+                        """)
+                .params(maxAttempts, stepId)
+                .update();
+    }
+
     public void scheduleRetry(UUID stepId, long delayMs, String error) {
         jdbc.sql("""
                         UPDATE step_runs

@@ -14,13 +14,13 @@ Security (HTTP Basic or OAuth2 resource server) and a `PrincipalResolver`; it de
 <dependency>
     <groupId>dev.weft</groupId>
     <artifactId>weft-spring-boot-starter</artifactId>
-    <version>1.0.0</version>
+    <version>1.1.0</version>
 </dependency>
 <!-- optional: HTTP API security + authenticated principals for approval roles -->
 <dependency>
     <groupId>dev.weft</groupId>
     <artifactId>weft-spring-security-starter</artifactId>
-    <version>1.0.0</version>
+    <version>1.1.0</version>
 </dependency>
 ```
 
@@ -258,7 +258,7 @@ JSON entry point) or `{"error":{"code":"UNAUTHORIZED","message":"A valid API key
 | 400 | `INVALID_PRINCIPAL` | Missing/blank principal on a decision, or `createdBy` > 200 chars |
 | 400 | `IDEMPOTENCY_KEY_REQUIRED`, `INVALID_REFUND` | Demo refund endpoint misuse |
 | 401 | `UNAUTHORIZED` | Missing/invalid HTTP Basic or bearer credentials (security starter), or missing API key in legacy API-key mode |
-| 403 | `FORBIDDEN` | Authenticated but the URL role gate refused (e.g. a FINANCE user calling `POST /api/runs`, or a RUNNER registering a workflow) |
+| 403 | `FORBIDDEN` | Authenticated but the URL role gate refused (e.g. a FINANCE user calling `POST /api/runs`, a RUNNER registering a workflow, or a non-admin calling retry) |
 | 403 | `ROLE_REQUIRED` | Decision made by a principal without a role listed in the approval step's `approverRoles` |
 | 403 | `SELF_APPROVAL_FORBIDDEN` | Decision by the run's creator on a step with `separationOfDuties=true` |
 | 403 | `SOD_UNVERIFIABLE` | `separationOfDuties=true` but the run has no recorded `created_by` |
@@ -266,6 +266,8 @@ JSON entry point) or `{"error":{"code":"UNAUTHORIZED","message":"A valid API key
 | 409 | `IDEMPOTENCY_KEY_REUSED` | Same `Idempotency-Key`, different workflow or input |
 | 409 | `NOT_AN_APPROVAL_STEP`, `APPROVAL_NOT_PENDING`, `RUN_NOT_WAITING` | Decision sent for a step/run that is not parked at approval |
 | 409 | `ALREADY_DECIDED` | The same principal already voted the opposite way on this approval step |
+| 409 | `RUN_NOT_FAILED` | `POST /api/runs/{runId}/retry` called on a run that is not `FAILED` (or was concurrently retried) |
+| 409 | `NO_FAILED_STEP` | `POST /api/runs/{runId}/retry` on a `FAILED` run that has no `FAILED` step (e.g. condition-evaluation failure) |
 | 422 | `REFUND_AMOUNT_INVALID` | Demo refund amount ≤ 0 or greater than the order amount |
 | 500 | `INTERNAL_ERROR` | Unexpected server error (stack trace is logged; not returned; security-layer failures never include stack traces) |
 | 503 | `UPSTREAM_TIMEOUT`, `INTERRUPTED` | Demo CRM's simulated transient fault / interrupted simulated delay |
@@ -289,6 +291,7 @@ Two alternatives are supported; pick one.
 | `/api/demo/**` | public — the demo's stand-in CRM/refunds services are called by Java tools without user context; put real upstream services behind their own service auth |
 | `POST /api/workflows` | `ROLE_ADMIN` (`weft.security.admin-role`) |
 | `POST /api/runs` | `ROLE_RUNNER` or `ROLE_ADMIN` (`weft.security.runner-role`) |
+| `POST /api/runs/*/retry` | `ROLE_ADMIN` (`weft.security.admin-role`) — manual retry is an operator action |
 | other `/api/**` (run reads, stats, decisions, workflow reads) | any authenticated principal; approval decisions additionally enforce the step's roles and SoD inside `ApprovalService` |
 | other `/actuator/**` (including `/actuator/prometheus`) | `ROLE_ADMIN` |
 | anything else | authenticated |
@@ -303,7 +306,8 @@ Modes (`weft.security.mode`):
   maps `roles`, `groups`, `role`, `scope`, and `scp` claims (space-separated strings or arrays) to `ROLE_*`
   authorities, so `{"sub":"alice","roles":["REVIEWER","FINANCE"]}` yields principal `alice` with roles REVIEWER and
   FINANCE, and a policy `approverRoles: ["REVIEWER"]` accepts it. `sub` (or `preferred_username` when absent) is the
-  subject. Unauthenticated 401 / forbidden 403 use the same JSON envelope (no Basic challenge).
+  subject. Unauthenticated 401 / forbidden 403 use the same JSON envelope (no Basic challenge). This path is
+  covered end-to-end in `JwtSecurityIT` with real RS256 tokens against an embedded JWKS endpoint.
 
 The demo uses in-memory users `requester` (RUNNER), `reviewer` (RUNNER, REVIEWER), `finance` (FINANCE), and
 `admin` (ADMIN), password = username, with BCrypt cost 4 for local use only. Stateless HTTP Basic verifies the
@@ -514,10 +518,12 @@ Run statuses: `RUNNING`, `WAITING_APPROVAL`, `SUCCEEDED`, `FAILED`.
 Step statuses: `QUEUED`, `RUNNING`, `RETRY_SCHEDULED`, `WAITING_APPROVAL`, `SUCCEEDED`, `FAILED`, `SKIPPED`.
 
 Event types: `run.created`, `step.queued`, `step.skipped`, `step.succeeded`, `step.attempt_failed`,
-`step.retry_scheduled`, `step.lease_expired`, `step.failed`, `approval.requested`, `approval.vote_recorded`,
-`approval.approved`, `approval.rejected`, `approval.expired`, `run.succeeded`, `run.failed`.
+`step.retry_scheduled`, `step.lease_expired`, `step.retry_requested`, `step.failed`, `approval.requested`,
+`approval.vote_recorded`, `approval.approved`, `approval.rejected`, `approval.expired`, `run.succeeded`, `run.failed`.
 
 `step.retry_scheduled` payload has `reason: "error" | "lease_expired"`, `delayMs`, `attempt`, `nextAttempt`.
+`step.retry_requested` payload has `step`, `index`, `attempt` (the attempt number kept), `maxAttempts` (new budget),
+`previousError`, `requestedBy` (admin subject or null in unsecured mode).
 `approval.vote_recorded` payload has `step`, `index`, `approvedBy` (the voting subject), `comment`, `approvals`
 (number of approvals so far), `requiredApprovals`, `waitedMs`. `approval.approved` adds `approvals` (list of
 approving subjects) and `requiredApprovals`; approval output has `{approved, decidedBy, comment?, decidedAt,
@@ -570,6 +576,35 @@ Returns `200` with the updated `RunDetail` (which may still be `WAITING_APPROVAL
   `409 APPROVAL_NOT_PENDING` / `409 RUN_NOT_WAITING`; decisions are serialised on the step row lock.
 - If a quorum is not reached before `approval.timeoutSeconds`, the reaper fails the step and run with
   `Approval timed out after Ns` (`approval.expired` event); recorded votes remain for audit.
+
+#### `POST /api/runs/{runId}/retry`
+
+Manually retry the failed step of a `FAILED` run. **Requires `ROLE_ADMIN`** in secured mode (anonymous `401`,
+other roles `403 FORBIDDEN`). An admin can re-drive a failed tool/LLM/HTTP/approval step after fixing the upstream
+cause.
+
+```bash
+curl -s -u admin:admin -X POST localhost:8088/api/runs/$RUN_ID/retry
+```
+
+Returns `200` with the updated `RunDetail`; the failed step is `QUEUED` (or already claimed/re-parked) and the run
+is `RUNNING` (or `WAITING_APPROVAL` if a retried approval step has already parked again). A worker on any instance
+claims the step.
+
+- **Attempt counter is kept** (`attempt` is the fencing token and never resets); `maxAttempts` grows by the step's
+  configured attempts (for approval steps, `max(3, configured)`), granting a fresh retry budget.
+- The failed step's `output`, `error`, `finishedAt`/`durationMs`, start/lease fields, approval decision/expiry fields
+  and LLM usage fields are cleared; committed outputs of earlier steps in `runs.context` are preserved so execution
+  continues from the next step on success.
+- **Failed approval steps** restart with a fresh decision round: rows in `approval_decisions` for that step are
+  cleared (prior `approval.vote_recorded` / `approval.rejected` events remain in the audit trail) and the step
+  parks again with its snapshotted prompt/policy and a new timeout. A previously used approver may vote again.
+- Appends `step.retry_requested` with `{step, index, attempt, maxAttempts, previousError, requestedBy}` and
+  increments `weft_steps_manual_retries_total{type}`.
+- Errors: `404 RUN_NOT_FOUND`; `409 RUN_NOT_FAILED` when the run is not `FAILED` (including `RUNNING`,
+  `WAITING_APPROVAL` or `SUCCEEDED`); `409 NO_FAILED_STEP` when the run failed without a `FAILED` step (for example
+  a `when` condition evaluation error).
+- There is no scheduled dead-letter queue or automatic retry of rejections; manual retry is the recovery action.
 
 ### Stats
 
@@ -675,7 +710,8 @@ All meters carry `application="weft"` (demo sets `management.metrics.tags.applic
 | `weft_steps_attempts_total` | counter | `type`, `outcome` (`succeeded`, `failed`, `lease_expired`) | Attempt outcomes |
 | `weft_steps_retries_total` | counter | `type`, `reason` (`error`, `lease_expired`) | Retries scheduled |
 | `weft_steps_skipped_total` | counter | `type` | Steps skipped by a false `when` |
-| `weft_steps_stale_completions_total` | counter | — | Late results discarded by fencing (created lazily on first increment) |
+| `weft_steps_stale_completions_total` | counter | — | Late results discarded by fencing (pre-registered at 0) |
+| `weft_steps_manual_retries_total` | counter | `type` | Manual admin retries requested via `POST /api/runs/{runId}/retry` (pre-registered at 0) |
 | `weft_step_duration_seconds` | timer (histogram buckets) | `type`, `status` | Step attempt duration |
 | `weft_approvals_pending` | gauge | — | Approval steps currently `WAITING_APPROVAL` |
 | `weft_approvals_requested_total` | counter | — | Approval steps parked |
@@ -689,7 +725,10 @@ All meters carry `application="weft"` (demo sets `management.metrics.tags.applic
 
 `AgentToolAspect` records the tool metrics around every annotated method invocation (excluding the engine's
 retry/backoff wait). The provisioned Grafana dashboard has 24 panels including tool invocation rate and tool
-duration p50/p95/p99 by tool.
+duration p50/p95/p99 by tool. `WeftMetrics` pre-registers the engine's known zero-event counters (step attempts by
+type/outcome, retries by type/reason, skipped, stale completions, manual retries, approval requested/votes/decisions)
+at 0 so stat panels show `0` on a healthy system instead of "No data"; run finished/submitted stat panels use
+`or vector(0)` in the dashboard queries. Histograms still need a first observation.
 
 ## Configuration
 
@@ -705,7 +744,7 @@ demo's `application.yml` maps the environment variables below. Any property can 
 | `WEFT_AOP_ENABLED` | `weft.aop.enabled` | `true` | `AgentToolAspect` + AOP proxying; `false` = tools run uninstrumented |
 | `WEFT_SECURITY_ENABLED` | `weft.security.enabled` | `true` | Enable the Spring Security auto-configuration (only relevant when `weft-spring-security-starter` is on the classpath) |
 | `WEFT_SECURITY_MODE` | `weft.security.mode` | `basic` | `basic` (HTTP Basic via the app's `UserDetailsService`) or `jwt` (OAuth2 resource server; configure `spring.security.oauth2.resourceserver.jwt.issuer-uri` / `jwk-set-uri`) |
-| `weft.security.runner-role` / `weft.security.admin-role` | — | `RUNNER` / `ADMIN` | Role names required for `POST /api/runs` and `POST /api/workflows` + non-health actuator |
+| `weft.security.runner-role` / `weft.security.admin-role` | — | `RUNNER` / `ADMIN` | Role names required for `POST /api/runs`, and `POST /api/workflows` / `POST /api/runs/*/retry` / non-health actuator |
 | `WEFT_API_KEY` | `weft.api-key` | empty (off) | Legacy starter-only mode: require `X-API-Key`/Bearer on non-GET `/api/**` (trimmed); leave empty when using Spring Security |
 | `WEFT_BASE_URL` | `weft.base-url` | `http://localhost:8088` | Base URL tools use to call the demo CRM/refunds endpoints |
 | `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | `spring.datasource.*` (demo) | `localhost`, `5433`, `weft`, `weft`, `weft` | PostgreSQL connection |

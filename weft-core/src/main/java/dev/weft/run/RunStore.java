@@ -71,6 +71,21 @@ public class RunStore {
                 .update();
     }
 
+    /**
+     * Puts a FAILED run back into RUNNING at the failed step index for a manual retry.
+     * The context (committed outputs of earlier steps) is preserved.
+     */
+    public void markRetrying(UUID runId, int stepIndex) {
+        jdbc.sql("""
+                        UPDATE runs
+                           SET status = 'RUNNING', error = NULL, finished_at = NULL,
+                               current_step_index = ?, updated_at = now()
+                         WHERE id = ?
+                        """)
+                .params(stepIndex, runId)
+                .update();
+    }
+
     public void markSucceeded(UUID runId, Map<String, Object> context) {
         jdbc.sql("""
                         UPDATE runs

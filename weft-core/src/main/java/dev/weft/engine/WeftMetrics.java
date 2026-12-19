@@ -8,6 +8,7 @@ import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import java.time.Duration;
+import java.util.List;
 
 /**
  * Every metric goes through this class so names and tags stay consistent between
@@ -23,6 +24,36 @@ public class WeftMetrics {
         Gauge.builder("weft.approvals.pending", steps, StepStore::countWaitingApproval)
                 .description("Approval steps currently waiting for a human decision")
                 .register(registry);
+        preRegisterZeroCounters(registry);
+    }
+
+    /**
+     * Micrometer only creates a counter when it is first incremented, so
+     * {@code sum(weft_runs_finished_total{status="FAILED"})} and similar zero-event queries
+     * would return "No data" until the first failure or expiry. Register the known
+     * tag combinations up front at zero so dashboards show 0 on a healthy system.
+     */
+    private static void preRegisterZeroCounters(MeterRegistry registry) {
+        Counter.builder("weft.steps.stale_completions").register(registry);
+        Counter.builder("weft.approvals.requested").register(registry);
+        for (StepType type : StepType.values()) {
+            Counter.builder("weft.steps.manual_retries").tag("type", type.wire()).register(registry);
+            for (String outcome : List.of("succeeded", "failed", "lease_expired")) {
+                Counter.builder("weft.steps.attempts")
+                        .tag("type", type.wire()).tag("outcome", outcome).register(registry);
+            }
+            for (String reason : List.of("error", "lease_expired")) {
+                Counter.builder("weft.steps.retries")
+                        .tag("type", type.wire()).tag("reason", reason).register(registry);
+            }
+            Counter.builder("weft.steps.skipped").tag("type", type.wire()).register(registry);
+        }
+        for (String decision : List.of("approve", "reject")) {
+            Counter.builder("weft.approvals.votes").tag("decision", decision).register(registry);
+        }
+        for (String decision : List.of("approved", "rejected", "expired")) {
+            Counter.builder("weft.approvals.decisions").tag("decision", decision).register(registry);
+        }
     }
 
     public void runCreated(String workflow) {
@@ -53,6 +84,10 @@ public class WeftMetrics {
                 .tag("status", status)
                 .register(registry)
                 .record(Duration.ofMillis(Math.max(0, durationMs)));
+    }
+
+    public void manualRetry(StepType type) {
+        Counter.builder("weft.steps.manual_retries").tag("type", type.wire()).register(registry).increment();
     }
 
     public void retry(StepType type, String reason) {

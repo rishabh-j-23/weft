@@ -48,6 +48,8 @@ import org.springframework.security.web.access.AccessDeniedHandler;
  *       and {@code /error};</li>
  *   <li>{@code POST /api/workflows}: {@code adminRole} (default ADMIN);</li>
  *   <li>{@code POST /api/runs}: {@code runnerRole} (default RUNNER) or ADMIN;</li>
+ *   <li>{@code POST /api/runs/*&#47;retry}: {@code adminRole} (default ADMIN), like workflow
+ *       registration — manual retry is an operator action;</li>
  *   <li>other {@code /api/**}: authenticated (workflow-specific approval roles are
  *       enforced inside {@code ApprovalService});</li>
  *   <li>other {@code /actuator/**} (including {@code /actuator/prometheus}): ADMIN.</li>
@@ -88,6 +90,7 @@ public class WeftSecurityAutoConfiguration {
                         // Demo stand-in CRM/refunds endpoints are called by Java tools without user context.
                         .requestMatchers("/api/demo/**").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/workflows").hasRole(properties.adminRole())
+                        .requestMatchers(HttpMethod.POST, "/api/runs/*/retry").hasRole(properties.adminRole())
                         .requestMatchers(HttpMethod.POST, "/api/runs")
                         .hasAnyRole(properties.runnerRole(), properties.adminRole())
                         .requestMatchers("/api/**").authenticated()

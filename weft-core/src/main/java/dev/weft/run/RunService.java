@@ -7,6 +7,8 @@ import dev.weft.common.JsonCodec;
 import dev.weft.engine.Advancer;
 import dev.weft.engine.WeftMetrics;
 import dev.weft.run.RunViews.RunDetail;
+import dev.weft.workflow.StepDefinition;
+import dev.weft.workflow.StepType;
 import dev.weft.workflow.WorkflowRow;
 import dev.weft.workflow.WorkflowStore;
 import java.nio.charset.StandardCharsets;
@@ -113,6 +115,63 @@ public class RunService {
         return runs.list(status, limit);
     }
 
+    /**
+     * Manually retries the failed step of a FAILED run. The step is re-queued with the
+     * same attempt counter (the fencing token never resets) plus a fresh attempt budget;
+     * the run returns to RUNNING so any worker can claim it. For a failed approval step
+     * the previous round's votes are cleared (the events keep the audit history) so the
+     * step parks again for a fresh decision. The HTTP layer restricts this to admins.
+     */
+    public RunDetail retryFailedStep(UUID runId) {
+        return retryFailedStep(runId, null);
+    }
+
+    public RunDetail retryFailedStep(UUID runId, String requestedBy) {
+        String actor = normaliseRequestedBy(requestedBy);
+        tx.executeWithoutResult(status -> retryInTransaction(runId, actor));
+        return get(runId);
+    }
+
+    private void retryInTransaction(UUID runId, String actor) {
+        RunRow snapshot = runs.findById(runId)
+                .orElseThrow(() -> ApiException.notFound("RUN_NOT_FOUND", "No run with id " + runId));
+        if (snapshot.status() != RunStatus.FAILED) {
+            throw ApiException.conflict("RUN_NOT_FAILED",
+                    "Run " + runId + " is " + snapshot.status() + "; only FAILED runs can be retried");
+        }
+
+        // Lock order is always step_runs -> runs.
+        StepRow failed = steps.findFailedByRunIdForUpdate(runId)
+                .orElseThrow(() -> ApiException.conflict("NO_FAILED_STEP",
+                        "Run " + runId + " has no failed step to retry"));
+        RunRow run = runs.findByIdForUpdate(runId)
+                .orElseThrow(() -> ApiException.notFound("RUN_NOT_FOUND", "No run with id " + runId));
+        if (run.status() != RunStatus.FAILED || failed.status() != StepStatus.FAILED) {
+            throw ApiException.conflict("RUN_NOT_FAILED",
+                    "Run " + runId + " is no longer in a retryable FAILED state");
+        }
+
+        StepDefinition definition = run.definition().steps().get(failed.stepIndex());
+        int configuredAttempts = definition.type() == StepType.APPROVAL
+                ? Math.max(3, definition.effectiveRetry().attempts())
+                : definition.effectiveRetry().attempts();
+        int newMaxAttempts = (int) Math.min(Integer.MAX_VALUE, (long) failed.attempt() + configuredAttempts);
+
+        if (definition.type() == StepType.APPROVAL) {
+            decisions.deleteByStepId(failed.id());
+        }
+        steps.requeueAfterManualRetry(failed.id(), newMaxAttempts);
+        runs.markRetrying(runId, failed.stepIndex());
+        events.append(runId, "step.retry_requested", payload(
+                "step", failed.stepKey(),
+                "index", failed.stepIndex(),
+                "attempt", failed.attempt(),
+                "maxAttempts", newMaxAttempts,
+                "previousError", failed.error(),
+                "requestedBy", actor));
+        metrics.manualRetry(failed.type());
+    }
+
     private UUID createInTransaction(String workflowName, Map<String, Object> input, String key, String fingerprint,
                                      String createdBy) {
         WorkflowRow workflow = workflows.findByName(workflowName)
@@ -178,5 +237,16 @@ public class RunService {
             throw ApiException.badRequest("INVALID_PRINCIPAL", "createdBy must be at most " + MAX_CREATED_BY + " characters");
         }
         return creator;
+    }
+
+    private static String normaliseRequestedBy(String requestedBy) {
+        if (requestedBy == null || requestedBy.isBlank()) {
+            return null;
+        }
+        String actor = requestedBy.trim();
+        if (actor.length() > MAX_CREATED_BY) {
+            throw ApiException.badRequest("INVALID_PRINCIPAL", "requestedBy must be at most " + MAX_CREATED_BY + " characters");
+        }
+        return actor;
     }
 }

@@ -92,6 +92,16 @@ public class RunController {
     }
 
     /**
+     * Manually retry the failed step of a FAILED run (admin only in secured mode).
+     * Returns the updated run detail; the step is QUEUED and any worker may claim it.
+     */
+    @PostMapping("/{runId}/retry")
+    public RunDetail retry(@PathVariable UUID runId, HttpServletRequest http) {
+        Principal principal = principals == null ? null : principals.resolve(http);
+        return runs.retryFailedStep(runId, principal == null ? null : principal.subject());
+    }
+
+    /**
      * Unsecured-mode fallback: use the request's {@code decidedBy} as the subject with no
      * roles. Role-restricted approvals still fail closed (403 ROLE_REQUIRED).
      */

@@ -82,7 +82,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(weft_runs_submitted_total)",
+          "expr": "sum(weft_runs_submitted_total) or vector(0)",
           "legendFormat": "submitted"
         }
       ]
@@ -126,7 +126,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(weft_runs_finished_total{status=\"SUCCEEDED\"})",
+          "expr": "sum(weft_runs_finished_total{status=\"SUCCEEDED\"}) or vector(0)",
           "legendFormat": "succeeded"
         }
       ]
@@ -170,7 +170,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(weft_runs_finished_total{status=\"FAILED\"})",
+          "expr": "sum(weft_runs_finished_total{status=\"FAILED\"}) or vector(0)",
           "legendFormat": "failed"
         }
       ]
@@ -214,7 +214,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(weft_approvals_pending)",
+          "expr": "sum(weft_approvals_pending) or vector(0)",
           "legendFormat": "pending"
         }
       ]
@@ -259,7 +259,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(weft_steps_stale_completions_total)",
+          "expr": "sum(weft_steps_stale_completions_total) or vector(0)",
           "legendFormat": "stale"
         }
       ]
@@ -303,7 +303,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(weft_steps_attempts_total{outcome=\"lease_expired\"})",
+          "expr": "sum(weft_steps_attempts_total{outcome=\"lease_expired\"}) or vector(0)",
           "legendFormat": "recovered"
         }
       ]

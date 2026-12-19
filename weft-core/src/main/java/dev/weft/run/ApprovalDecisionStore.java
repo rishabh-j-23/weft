@@ -54,6 +54,16 @@ public class ApprovalDecisionStore {
                 .update();
     }
 
+    /**
+     * Clears the previous approval round when a failed approval step is manually retried.
+     * Prior votes remain in run_events for audit; the fresh round starts with no votes.
+     */
+    public void deleteByStepId(UUID stepRunId) {
+        jdbc.sql("DELETE FROM approval_decisions WHERE step_run_id = ?")
+                .param(stepRunId)
+                .update();
+    }
+
     public List<Decision> findByStepId(UUID stepRunId) {
         return jdbc.sql("SELECT * FROM approval_decisions WHERE step_run_id = ? ORDER BY decided_at, id")
                 .param(stepRunId)

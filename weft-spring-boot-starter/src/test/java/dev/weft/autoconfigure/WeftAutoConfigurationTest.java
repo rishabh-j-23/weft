@@ -30,6 +30,7 @@ import dev.weft.workflow.ToolConfig;
 import dev.weft.workflow.WorkflowDefinition;
 import dev.weft.workflow.WorkflowService;
 import dev.weft.workflow.WorkflowValidator;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Clock;
@@ -73,6 +74,20 @@ class WeftAutoConfigurationTest {
             assertThat(context).hasSingleBean(StepStore.class);
             assertThat(context).hasSingleBean(ApprovalDecisionStore.class);
             assertThat(context).hasSingleBean(WeftMetrics.class);
+            // Zero-event counters are registered up front so dashboards render 0, not "No data".
+            MeterRegistry registry = context.getBean(MeterRegistry.class);
+            assertThat(registry.find("weft.steps.stale_completions").counter()).isNotNull()
+                    .extracting(c -> c.count()).isEqualTo(0.0);
+            assertThat(registry.find("weft.steps.attempts").tag("type", "tool").tag("outcome", "lease_expired")
+                    .counter()).isNotNull().extracting(Counter::count).isEqualTo(0.0);
+            assertThat(registry.find("weft.steps.retries").tag("type", "http").tag("reason", "error")
+                    .counter()).isNotNull().extracting(Counter::count).isEqualTo(0.0);
+            assertThat(registry.find("weft.approvals.decisions").tag("decision", "expired")
+                    .counter()).isNotNull().extracting(Counter::count).isEqualTo(0.0);
+            assertThat(registry.find("weft.approvals.votes").tag("decision", "approve")
+                    .counter()).isNotNull().extracting(Counter::count).isEqualTo(0.0);
+            assertThat(registry.find("weft.steps.manual_retries").tag("type", "tool")
+                    .counter()).isNotNull().extracting(Counter::count).isEqualTo(0.0);
             assertThat(context).hasSingleBean(WorkflowService.class);
             assertThat(context).hasSingleBean(WorkflowValidator.class);
             assertThat(context).hasSingleBean(WorkflowRegistrar.class);

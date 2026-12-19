@@ -63,7 +63,7 @@ weft-expense-approval           separate repository consuming the published star
 | `weft-spring-boot-starter` | `weft-core`, `spring-boot-starter-web`, `spring-boot-starter-aop`, `spring-boot-starter-validation`, Flyway + PostgreSQL driver | three auto-configurations, `@AgentTool`, `AgentToolScanner`, `AgentToolAspect`, `WorkflowRegistrar`, web controllers/handler/filter/interceptor, `PrincipalResolver` |
 | `weft-spring-security-starter` | `weft-spring-boot-starter`, `spring-boot-starter-security`, `spring-boot-starter-oauth2-resource-server` | `WeftSecurityAutoConfiguration` (filter chain, JSON 401/403, endpoint roles), `SecurityContextPrincipalResolver`, `WeftJwtAuthenticationConverter`, `WeftSecurityProperties` |
 | `weft-demo` | both starters, `spring-boot-starter-actuator`, `micrometer-registry-prometheus` | `WeftDemoApplication`, `DemoSecurityConfiguration` (demo users), `WorkflowConfiguration` (Java DSL), `CrmTools`/`RefundTools` (`@AgentTool` + `RestClient`), demo CRM/refund endpoints + ledger, sign-in dashboard, integration tests |
-| `weft-expense-approval` (separate repo) | published `weft-spring-boot-starter` + `weft-spring-security-starter` 1.0.0 | expense-claim workflow, manager + finance approval levels, roles + SoD + budget ledger, its own tests |
+| `weft-expense-approval` (separate repo) | published `weft-spring-boot-starter` + `weft-spring-security-starter` 1.1.0 | expense-claim workflow, manager + finance approval levels, roles + SoD + budget ledger, its own tests |
 
 Dependency direction is inward: demo/consumer → starters → core. `weft-core` knows nothing about HTTP
 controllers, Spring MVC, AOP, Spring Security, or the demo. `ApiException` carries an `int` status so the core
@@ -367,6 +367,24 @@ with `Principal.normaliseRole`. Controllers:
 view and `approvalsRequired`/`approverRoles` from the snapshot; `RunDetail.createdBy` exposes the requester. The
 partial state is therefore visible through the same `GET /api/runs/{id}` and dashboard timeline.
 
+### Manual retry of a failed step
+
+`RunService.retryFailedStep(runId, requestedBy)` (exposed as `POST /api/runs/{runId}/retry`, ADMIN-only in the
+security starter) recovers a `FAILED` run without SQL:
+
+1. Lock order is again `step_runs` → `runs`: read the run to require `FAILED`, lock its single `FAILED` step
+   (`SELECT … FOR UPDATE`), lock the run and re-check both states; a run failed by a condition error has no
+   `FAILED` step and gets `409 NO_FAILED_STEP`; non-`FAILED` runs get `409 RUN_NOT_FAILED`.
+2. The step keeps its `attempt` (the fencing token never resets) and gets a fresh budget: `maxAttempts = attempt +
+   configured` (approval steps use `max(3, configured)`). Output, error, lease, finish/duration, approval and LLM
+   fields are cleared; status becomes `QUEUED`, `scheduled_at = now()`.
+3. For a failed approval step the previous round's `approval_decisions` rows are deleted and the step parks again
+   under the same snapshotted policy/timeout; prior events (`approval.vote_recorded`, `approval.rejected`) remain
+   in the audit log.
+4. The run returns to `RUNNING` at that step index with its context (earlier committed outputs) intact;
+   `step.retry_requested` is appended and `weft_steps_manual_retries_total{type}` incremented. Any worker instance
+   claims the step on its next poll and continues normally.
+
 ### Why enforcement lives in `ApprovalService`
 
 Endpoint role gates cannot express workflow-dependent rules (which role this step requires, whether this principal
@@ -384,15 +402,15 @@ coarse URL roles only; it never decides approvals.
   responses in the normal error envelope (`requestId` from MDC, `timestamp`), `WWW-Authenticate: Basic realm="weft"`
   in basic mode only;
 - endpoint rules: public static assets, `/actuator/health/**`, `/actuator/info`, `/api/demo/**`, `/error`;
-  `POST /api/workflows` → ADMIN; `POST /api/runs` → RUNNER or ADMIN; other `/api/**` → authenticated; other
-  `/actuator/**` (including Prometheus) → ADMIN; everything else authenticated. Role names are
-  `weft.security.runner-role` / `weft.security.admin-role` (default RUNNER/ADMIN);
+  `POST /api/workflows` → ADMIN; `POST /api/runs` → RUNNER or ADMIN; `POST /api/runs/*/retry` → ADMIN; other
+  `/api/**` → authenticated; other `/actuator/**` (including Prometheus) → ADMIN; everything else authenticated.
+  Role names are `weft.security.runner-role` / `weft.security.admin-role` (default RUNNER/ADMIN);
 - `mode=basic` (default): `httpBasic` against the app's `UserDetailsService`/`AuthenticationManager` (demo:
   in-memory `requester`, `reviewer`, `finance`, `admin` with BCrypt cost 4 — weak on purpose for local demo);
 - `mode=jwt`: `oauth2ResourceServer().jwt(...)` using Boot's `JwtDecoder` from
   `spring.security.oauth2.resourceserver.jwt.*`; `WeftJwtAuthenticationConverter` maps `roles`, `groups`, `role`,
   `scope`, `scp` claims (strings or arrays) to `ROLE_*` authorities and uses `sub` (or `preferred_username`) as the
-  subject.
+  subject. `JwtSecurityIT` exercises this mode end-to-end with an embedded JWKS endpoint and real RS256 tokens.
 
 Ordering matters: `@AutoConfiguration(after = WeftAutoConfiguration.class, before = {WeftWebAutoConfiguration.class,
 SecurityAutoConfiguration.class})`. Its `PrincipalResolver` bean exists before the web auto-configuration evaluates
@@ -472,7 +490,9 @@ approval_decisions` + its index). Tool steps reuse `type = 'tool'` in `step_runs
 ```
 
 A step's `attempt` is incremented at claim time and is the **fencing token**: every write a worker makes must
-match `(step_runs.id, status = 'RUNNING', lease_owner = workerId, attempt = claimedAttempt)`.
+match `(step_runs.id, status = 'RUNNING', lease_owner = workerId, attempt = claimedAttempt)`. A `FAILED` run can
+be returned to `RUNNING` by the admin-only manual retry, which re-queues its failed step while keeping `attempt`
+and raising `max_attempts`.
 
 ## Request path: submitting and deciding
 
@@ -506,6 +526,12 @@ re-runs the replay lookup, so both callers receive the same run.
    Nothing further is queued.
 
 The decision does not need the worker that parked the run; any instance can accept any vote.
+
+**`POST /api/runs/{runId}/retry`** (`RunService.retryFailedStep`) — one transaction: lock the failed step
+(`FOR UPDATE`), lock the run, require both `FAILED`, keep `attempt`, raise `max_attempts`, clear the failed
+step's output/error/approval round, mark the step `QUEUED` and the run `RUNNING` at that index, append
+`step.retry_requested`. Any worker then claims it; see
+[Manual retry of a failed step](#manual-retry-of-a-failed-step).
 
 ## Worker path
 
@@ -671,11 +697,12 @@ sandbox property.
   fields on the worker's virtual thread.
 - **Engine metrics:** all meters are created in `WeftMetrics` so names/tags stay aligned with
   `ops/grafana/dashboards/weft.json` (run rates by status, step attempt outcomes, retry reasons, p50/p95/p99 step
-  duration by type, pending approvals, approval wait, approval votes vs finalized decisions, lease recoveries,
-  stale completions, LLM tokens/cost). `WeftMetrics` documents why the submitted counter is
-  `weft.runs.submitted` (Micrometer strips a trailing `created`, which would collide with `weft_runs_total`) and
-  takes an `ObjectProvider<MeterRegistry>` with a `SimpleMeterRegistry` fallback so plain Boot apps without
-  actuator still start.
+  duration by type, pending approvals, approval wait, approval votes vs finalized decisions, manual retries, lease
+  recoveries, stale completions, LLM tokens/cost). Common zero-event counters are pre-registered at 0 so dashboards
+  show 0 instead of "No data", and the run-count stat panels use `or vector(0)`. `WeftMetrics` documents why the
+  submitted counter is `weft.runs.submitted` (Micrometer strips a trailing `created`, which would collide with
+  `weft_runs_total`) and takes an `ObjectProvider<MeterRegistry>` with a `SimpleMeterRegistry` fallback so plain
+  Boot apps without actuator still start.
 - **Tool metrics (AOP):** `AgentToolAspect` records `weft.tool.invocations{tool,outcome}` and
   `weft.tool.duration{tool,outcome}` with percentile histograms, using the app's registry or its own fallback
   `SimpleMeterRegistry`. These are emitted by the starter, independent of `WeftMetrics`, and appear in Grafana's
@@ -688,11 +715,12 @@ sandbox property.
 
 ## Testing strategy
 
-**118 tests** (`mvn test`, all passing) run across the four modules — 55 core, 23 boot starter, 10 security
-starter, 30 demo integration — plus 4 integration tests in the separate `weft-expense-approval` consumer. Core
+**123 tests** (`mvn test`, all passing) run across the four modules — 55 core, 23 boot starter, 10 security
+starter, 35 demo integration — plus 4 integration tests in the separate `weft-expense-approval` consumer. Core
 and starter tests are fast unit/context tests with no Docker; `weft-demo` integration tests use a real PostgreSQL
 16 container via Testcontainers (`TestEnvironment` starts one `postgres:16-alpine` container and picks a free
-port; the same image as `docker-compose.yml`).
+port; the same image as `docker-compose.yml`). `JwtSecurityIT` additionally serves an embedded JWKS endpoint and
+signs real RS256 bearer tokens.
 
 | Module | Class | Tests | What it pins down |
 |---|---|---|---|
@@ -707,7 +735,7 @@ port; the same image as `docker-compose.yml`).
 | core | `PrincipalTest` | 3 | subject required/bounded, role normalisation (`ROLE_` stripped, case, trim, blank rejected), role matching |
 | starter | `AgentToolAopTest` | 3 | `@AgentTool` discovered and invoked through the Spring proxy, aspect records counter + timer by tool/outcome, failures counted as errors with retryability kept, `weft.aop.enabled=false` runs tools without metrics |
 | starter | `AgentToolScannerTest` | 4 | method-name fallback + explicit name, invalid signature fails startup, private/final methods rejected, duplicate tool names across beans rejected |
-| starter | `WeftAutoConfigurationTest` | 6 | all engine beans present from a plain context with bound defaults, `openai` provider selected, custom `LlmProvider` replaces both built-ins, user `Clock`/`JsonCodec`/`ToolRegistry` override and validator sees user registry, `weft.enabled=false` registers nothing, no `MeterRegistry` bean still starts (`SimpleMeterRegistry` fallback) |
+| starter | `WeftAutoConfigurationTest` | 6 | all engine beans present from a plain context with bound defaults, `openai` provider selected, custom `LlmProvider` replaces both built-ins, user `Clock`/`JsonCodec`/`ToolRegistry` override and validator sees user registry, `weft.enabled=false` registers nothing, no `MeterRegistry` bean still starts (`SimpleMeterRegistry` fallback), zero-event counters pre-registered at 0 |
 | starter | `WeftWebAutoConfigurationTest` | 5 | web layer on by default, `weft.http.enabled=false` removes all web beans, back-off without core services, user controller wins, back-off outside servlet web apps |
 | starter | `ApiKeyInterceptorTest` | 5 | writes without/with wrong key rejected with JSON error; header and Bearer accepted; reads always allowed |
 | security | `WeftSecurityAutoConfigurationTest` | 5 | resolver + filter chain registered, user chain/resolver back-off, `weft.security.enabled=false`, back-off without core services, property normalisation |
@@ -717,6 +745,8 @@ port; the same image as `docker-compose.yml`).
 | demo | `ApprovalAuthorizationIT` | 5 | role eligibility (`403 ROLE_REQUIRED`, legacy fail-closed), separation of duties + unverifiable run (`SELF_APPROVAL_FORBIDDEN` / `SOD_UNVERIFIABLE`), quorum with idempotent duplicate votes and `409 ALREADY_DECIDED`, veto while quorum pending, partial-quorum expiry retaining votes |
 | demo | `EndToEndIT` | 7 | full stack over real HTTP (Basic auth): low-amount run skips approval and issues exactly one refund through `@AgentTool` steps, transient CRM faults retried then two approvals (reviewer + finance) resume the run, high-risk language forces approval and rejection has no side effect, idempotent resubmission, 12 concurrent runs get distinct refunds, structured correlated errors + unknown-tool JSON workflow rejected, health/metrics/dashboard/stats/workflows served |
 | demo | `SecurityIT` | 5 | public assets/health/demo vs JSON 401 with request id, wrong password 401, endpoint role gates (finance cannot submit, requester cannot register workflows, admin can, Prometheus requires admin), full two-approver HTTP flow with `403 ROLE_REQUIRED` for requester and SoD blocking self-approval, reviewer rejection over HTTP |
+| demo | `JwtSecurityIT` | 2 | OAuth2 resource-server mode with embedded JWKS + real RS256 tokens: 401 JSON envelope/no Basic challenge, malformed token, `roles`/`groups`/`scope` claims to endpoint roles, `403 FORBIDDEN` for wrong role, Prometheus ADMIN-only, two-approver flow using JWT subjects for `ROLE_REQUIRED`/quorum, `SELF_APPROVAL_FORBIDDEN` when a RUNNER+REVIEWER submits their own run |
+| demo | `ManualRetryIT` | 3 | admin-only retry (401 anonymous, 403 requester/finance, 404 unknown run), failed HTTP step retried with `attempt` kept and `maxAttempts` raised until it succeeds and continues, `409 RUN_NOT_FAILED`/`NO_FAILED_STEP`, rejected approval retried into a fresh decision round (prior events kept), `step.retry_requested` payload and `weft_steps_manual_retries_total` |
 | demo | `MultiInstanceIT` | 1 | two full app contexts on one PostgreSQL: cross-instance lease takeover, fenced stale completion, 12-run batch with no duplicate refunds, approval parked on one instance decided through the other |
 | demo | `ApiKeySecurityIT` | 1 | legacy starter-only mode (`weft.security.enabled=false` + Boot security excluded): `weft.api-key` gates writes, reads/stats/dashboard stay open, `X-Request-Id` present |
 
@@ -734,7 +764,7 @@ port; the same image as `docker-compose.yml`).
 | No per-role quota within one approval step | `requiredApprovals` counts distinct principals, not "one manager + one finance" in the same step | Sequential approval steps (as in `weft-expense-approval`); or per-role quora as a future `ApprovalConfig` extension |
 | No payload encryption or secret interpolation | Workflow definitions and inputs are plain JSONB | Secret references resolved at execution time (Vault/env), field-level encryption |
 | Polling-based claiming | Empty polls every 100 ms per instance (cheap with the partial index, not free) | `LISTEN/NOTIFY` or a dispatcher lease for sub-10 ms handoff; keep polling as the safety net |
-| No dead-letter/replay API | Failed runs are inspected, not re-driven; Crash C needed SQL | Add an admin "retry from failed step" command that re-queues safely |
+| No scheduled dead-letter queue / arbitrary-step replay | Manual retry re-queues the failed step of a `FAILED` run (admin only) and is the recovery path; events preserve prior approval rounds; there is no cron/backoff auto-retry for business rejections or UI button | Add scheduled retries/DLQ policies, step-level replay from any index, and an admin UI action |
 | Snapshot per run duplicates definition JSON | Storage grows with runs (~8 MB `runs` total for 1.4k runs) | Store `(workflow_id, version)` and keep immutable version rows; snapshot only if audit needs it |
 | Mock LLM by default | Benchmarks exclude real LLM latency/cost/failure modes | Benchmark against a local OpenAI-compatible stub with injected latency and errors |
 | Tool scanner instantiates non-lazy beans to inspect them | A non-lazy bean that fails outside a request context is skipped, not registered | Metadata-driven registration (annotation index) or a bean-definition attribute |
@@ -747,6 +777,7 @@ port; the same image as `docker-compose.yml`).
 | Framework-first modules (`weft-core` → `weft-spring-boot-starter` → `weft-spring-security-starter` → hosts `weft-demo` / `weft-expense-approval`) | Engine reusable from any Spring Boot app; security is optional; demo and consumer stay hosts, not the product; core stays web/security-free and testable | Single executable server: simpler jar, but workflows only exist as JSON and custom logic requires editing the engine; security baked into core forces an auth model on every host |
 | Approval policy enforced in `ApprovalService`, not only at the URL | Roles, quorum, and SoD depend on workflow snapshot + run creator + prior votes; evaluating under the same step/run row locks is race-free and fail-closed. Security starter handles authentication + coarse endpoint gates only | URL-only role checks: cannot express per-step roles/SoD and races with concurrent votes; storing users in weft: duplicates the host's IdP |
 | Approval votes as rows with `UNIQUE(step_run_id, subject)` | Idempotent retries, opposite-vote conflict, quorum counting, and audit (roles at decision time) in one place; partial quorum visible via API | Storing only a counter/JSON on the step row: loses subject-level idempotency and role-at-time audit |
+| Manual retry keeps the attempt counter and raises `max_attempts` | Preserves the fencing-token monotonic invariant and attempt history; admin retry feeds the same claim/lease path with no special execution code; a fresh approval round clears votes but keeps events | Resetting `attempt` to 0: would blur attempt history and weaken fencing assumptions; a separate replay engine: unnecessary complexity |
 | Optional Spring Security starter with ordered auto-configuration | `PrincipalResolver` and `SecurityFilterChain` bean ordering lets the web/security configs back off cleanly; Basic for local demo, JWT for production; apps can replace chain/resolver | Putting Security in the boot starter forces it on all consumers; ad-hoc filters per app duplicate the error envelope and endpoint policy |
 | `MeterRegistry` fallback (`SimpleMeterRegistry`) | Plain Boot consumers without actuator still start; actuator/metrics hosts get the real registry | Requiring actuator in the starter: heavier dependency and fails the consumer app |
 | Persist `step_attempts` separately from `step_runs` | Attempt history (including lease-expired and rejected ones) is queryable for audit and metrics without parsing events. | Derive attempts from events only. |

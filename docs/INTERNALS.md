@@ -23,9 +23,9 @@ names are given without line numbers because those move.
 | Tool SPI | `StepContext`, `StepHandler`, `ToolRegistry`, `ToolExecutor`, `ToolException` (core, `tool`) | typed context, handler lookup, JSON normalisation, retryability-carrying exception |
 | Validation / registry | `WorkflowValidator`, `WorkflowStore`, `WorkflowService` (core, `workflow`) | parse-at-registration checks (incl. approval-policy roles/quorum); upsert SQL; `registerIfChanged` vs `register` |
 | Executors | `LlmExecutor`, `LlmProvider`, `MockLlmProvider`, `OpenAiCompatibleLlmProvider`, `LlmPricing`, `HttpExecutor`, `HttpStepException`, `LlmException` (core, `executor`) | provider-agnostic LLM call; JDK `HttpClient` for declarative HTTP; all failures carry `retryable` |
-| Engine | `WorkerLoop`, `StepLifecycleService`, `Advancer`, `WeftMetrics`, `StepResult` (core, `engine`) | polling worker, fenced transitions, guard evaluation, metrics (`ObjectProvider<MeterRegistry>` fallback) |
-| Persistence | `RunStore`, `StepStore`, `AttemptStore`, `EventStore`, `ApprovalDecisionStore`, `RunViewFactory`, `RunViews`, rows/types (core, `run`) | explicit SQL via `JdbcClient`; row mappers; view assembly incl. `createdBy`, `approvalDecisions[]` |
-| Services | `RunService`, `ApprovalService` (core, `run`) | run submission with idempotency and `created_by`; role/quorum/SoD approval decisions |
+| Engine | `WorkerLoop`, `StepLifecycleService`, `Advancer`, `WeftMetrics`, `StepResult` (core, `engine`) | polling worker, fenced transitions, guard evaluation, metrics (zero-event counters pre-registered; `ObjectProvider<MeterRegistry>` fallback) |
+| Persistence | `RunStore`, `StepStore`, `AttemptStore`, `EventStore`, `ApprovalDecisionStore`, `RunViewFactory`, `RunViews`, rows/types (core, `run`) | explicit SQL via `JdbcClient`; row mappers; view assembly incl. `createdBy`, `approvalDecisions[]`; manual-retry requeue SQL |
+| Services | `RunService`, `ApprovalService` (core, `run`) | run submission with idempotency and `created_by`; admin retry of a failed step; role/quorum/SoD approval decisions |
 | Error type | `ApiException` (core, `api`) | `int status`, `String code`, factories incl. `forbidden`; no `spring-web` |
 | Auto-config | `WeftAutoConfiguration`, `WeftWebAutoConfiguration`, `WeftAopAutoConfiguration`, `AgentToolScanner`, `WorkflowRegistrar` (starter, `autoconfigure`); `WeftSecurityAutoConfiguration` (security) | conditional bean definitions, tool discovery, workflow publishing, stateless security chain + resolver |
 | Tool annotation / AOP | `AgentTool` (starter, `tool`), `AgentToolAspect` (starter, `aop`) | runtime method annotation; `@Around("@annotation(tool)")` metrics + logs, registry fallback |
@@ -317,6 +317,7 @@ calling `Advancer`, and `Advancer`'s `markRunning`/`markSucceeded` persists the 
 | `approval.approved` | final approving decision (quorum reached) | `step`, `approvedBy`, `comment`, `approvals` (list of subjects), `requiredApprovals`, `waitedMs` |
 | `approval.rejected` | any eligible rejection (veto) | `step`, `approvedBy`, `comment`, `approvals` (prior), `requiredApprovals`, `waitedMs` |
 | `approval.expired` | approval deadline passed | `step`, `attempt`, `waitedMs` |
+| `step.retry_requested` | an admin re-queued the failed step of a `FAILED` run | `step`, `index`, `attempt`, `maxAttempts`, `previousError`, `requestedBy` |
 | `run.succeeded` | no active step remains | `{}` |
 | `run.failed` | terminal failure (step, condition, timeout) | `step`, `error` |
 
@@ -718,6 +719,28 @@ second either sees its own existing vote (idempotent 200) or, for a different pr
 `WAITING_APPROVAL` step and gets 409 without touching the run. The `UNIQUE (step_run_id, subject)` constraint is
 the backstop for duplicate inserts.
 
+### `POST /api/runs/{runId}/retry` — `RunService.retryFailedStep`
+
+The controller resolves the `Principal` (admin-only via the security starter's URL rule
+`POST /api/runs/*/retry -> hasRole(adminRole)`) and passes its subject. `retryFailedStep(runId, requestedBy)`
+normalises `requestedBy` (≤ 200, blank → null) and runs one `TransactionTemplate`:
+
+1. `runs.findById(runId)` (non-locking) → 404 `RUN_NOT_FOUND`; if status is not `FAILED` → 409 `RUN_NOT_FAILED`.
+2. `steps.findFailedByRunIdForUpdate(runId)` — `SELECT * FROM step_runs WHERE run_id = ? AND status = 'FAILED'
+   ORDER BY step_index LIMIT 1 FOR UPDATE`; empty → 409 `NO_FAILED_STEP` (a run failed by a condition error has
+   no `FAILED` step). This locks the step first, preserving the `step_runs -> runs` order.
+3. `runs.findByIdForUpdate(runId)` and re-check both statuses; a concurrent retry made the state non-`FAILED`
+   (or the failed step was already requeued) → 409 `RUN_NOT_FAILED`.
+4. Read the step definition from the run snapshot: `configured = type == APPROVAL ? max(3, attempts) :
+   attempts`; `newMaxAttempts = attempt + configured` (attempt is never reset).
+5. If approval step: `ApprovalDecisionStore.deleteByStepId` removes the prior round's rows (events keep history).
+6. `StepStore.requeueAfterManualRetry`: `status = QUEUED`, `scheduled_at = now()`, `max_attempts = ?`, clears
+   lease, start/finish/duration, output, error, approval prompt/expiry/decider and LLM usage; `attempt` untouched.
+7. `RunStore.markRetrying`: `status = RUNNING`, `error = null`, `finished_at = null`,
+   `current_step_index = failed.stepIndex()`; `runs.context` keeps earlier committed outputs.
+8. Append `step.retry_requested`, call `metrics.manualRetry(type)` (counter `weft.steps.manual_retries`,
+   pre-registered). After commit `get(runId)` returns the view; any worker claims the queued step normally.
+
 ### View assembly (`RunViewFactory`)
 
 `RunService.get(runId)` loads `runs`, `step_runs` (ordered by step_index), `step_attempts`, `run_events`, and
@@ -765,7 +788,16 @@ before the LLM token fields; a thrown extension fails the request (500 envelope)
   backs off both beans.
   In `mode=jwt`, `WeftJwtAuthenticationConverter` reads `roles`, `groups`, `role`, `scope`, `scp` claims (string
   or collection; strings split on whitespace), normalises to `ROLE_*` authorities, and chooses
-  `preferred_username` if present else `sub` as the name.
+  `preferred_username` if present else `sub` as the name. `JwtSecurityIT` exercises this path end-to-end with an
+  embedded JWKS HTTP server (`com.sun.net.httpserver`), real RS256 tokens minted by `NimbusJwtEncoder`, and Boot's
+  `NimbusJwtDecoder` configured through `spring.security.oauth2.resourceserver.jwt.jwk-set-uri`.
+- **Zero-event metrics.** `WeftMetrics`'s constructor calls `preRegisterZeroCounters(registry)`, which registers
+  `weft.steps.attempts` for every `StepType` × `{succeeded, failed, lease_expired}`, `weft.steps.retries` for every
+  type × `{error, lease_expired}`, `weft.steps.skipped` per type, `weft.steps.manual_retries` per type,
+  `weft.steps.stale_completions`, `weft.approvals.requested`, `weft.approvals.votes` × `{approve, reject}`, and
+  `weft.approvals.decisions` × `{approved, rejected, expired}` at 0. Counters then increment on the same
+  name/tags, so dashboards see 0 instead of "No data"; run-count stat panels use `or vector(0)` because the
+  `workflow` tag is only known at runtime.
 - **`AgentToolAspect` fallback**: the aspect takes `ObjectProvider<MeterRegistry>` and lazily creates a
   `SimpleMeterRegistry` when no registry bean exists; metrics are recorded via `Counter`/`Timer` lookups on that
   registry. `WeftMetrics` has the same fallback (`registry.getIfAvailable(SimpleMeterRegistry::new)`).
@@ -1182,6 +1214,12 @@ SELECT s.step_key, d.subject, d.roles, d.decision, d.comment, d.decided_at
   FROM approval_decisions d JOIN step_runs s ON s.id = d.step_run_id
  WHERE s.run_id = '<run-id>' ORDER BY d.decided_at;
 
+-- manually retried runs and their failed/requeued step
+SELECT r.id, r.status, r.error, s.step_key, s.status AS step_status, s.attempt, s.max_attempts
+  FROM runs r JOIN step_runs s ON s.run_id = r.id
+ WHERE EXISTS (SELECT 1 FROM run_events e WHERE e.run_id = r.id AND e.type = 'step.retry_requested')
+ ORDER BY r.created_at DESC LIMIT 10;
+
 -- runs with an unverifiable creator for a SoD step
 SELECT id, workflow_name, status, created_by FROM runs WHERE workflow_name = '<name>' ORDER BY created_at DESC LIMIT 10;
 
@@ -1213,6 +1251,9 @@ SELECT pid, state, wait_event_type, wait_event, query FROM pg_stat_activity
 | `403 SELF_APPROVAL_FORBIDDEN` / `403 SOD_UNVERIFIABLE` | `.separationOfDuties(true)`: voter equals `runs.created_by`, or run has no recorded creator | `SELECT created_by FROM runs WHERE id=…`; check the security resolver is active and the submitter was authenticated |
 | `409 ALREADY_DECIDED` on a decision | same subject already voted the opposite way on this step | `approval_decisions` for the step; same-decision repeats are idempotent 200 |
 | `409 APPROVAL_NOT_PENDING` on decision | step already approved/rejected/expired | `step_runs.status`, attempts |
+| `409 RUN_NOT_FAILED` on retry | run is `RUNNING`/`WAITING_APPROVAL`/`SUCCEEDED`, or a concurrent retry already requeued it | `SELECT status FROM runs WHERE id=…`; only `FAILED` runs are retryable |
+| `409 NO_FAILED_STEP` on retry | run failed outside a step (e.g. `when` condition evaluation error) | `SELECT step_key,status FROM step_runs WHERE run_id=…`; no `FAILED` row to requeue |
+| Run stays `FAILED` after `POST .../retry` | URL gate rejected (401/403) or worker disabled on all instances | response code; `WEFT_WORKER_ENABLED`; check `step.retry_requested` event and `weft_steps_manual_retries_total` |
 | `500` on `GET /actuator/prometheus` with `Accept: application/json` | Prometheus endpoint negotiation quirk in this demo stack; scrape with default/plain headers | use `curl` (no JSON Accept) or Prometheus itself |
 | `404`/`401` changes after adding the security starter | Boot auto-config active and security chain enforcing rules | check `weft.security.enabled`; in legacy API-key mode exclude Boot security auto-configs too |
 | `weft_steps_stale_completions_total` grows | worker lost its lease (long pause, DB blip) and returned after re-claim | logs `Lost lease` / `Discarding stale`; heartbeat interval vs lease duration |
@@ -1260,6 +1301,7 @@ histogram_quantile(0.95, sum by (le, tool) (rate(weft_tool_duration_seconds_buck
 sum by (tool, outcome) (increase(weft_tool_invocations_total[5m]))
 sum by (decision) (increase(weft_approvals_votes_total[5m]))
 sum by (decision) (increase(weft_approvals_decisions_total[5m]))
+sum by (type) (increase(weft_steps_manual_retries_total[5m]))
 histogram_quantile(0.5, sum by (le) (rate(weft_approval_wait_seconds_bucket[5m])))
 ```
 
@@ -1288,7 +1330,10 @@ histogram_quantile(0.5, sum by (le) (rate(weft_approval_wait_seconds_bucket[5m])
 10. **Every approval decision is authorized under the locks.** Eligibility, SoD, duplicate/opposite vote, quorum
     count, insertion into `approval_decisions`, the state transition, events, and next-step queueing happen in
     one `step_runs → runs` transaction; denials write nothing.
-11. **Auto-configured beans are optional and conditional.** Any new starter bean should use
+11. **Manual retry never resets `attempt`.** It requeues the failed step with a raised `max_attempts` under the
+    same `step_runs → runs` locks and keeps prior context; deleting prior approval decisions on retry is the only
+    destructive part and events retain the audit history.
+12. **Auto-configured beans are optional and conditional.** Any new starter bean should use
     `@ConditionalOnMissingBean`, be registered in an auto-configuration listed in `AutoConfiguration.imports`, and
     have a test proving user replacement and `weft.enabled=false`/`weft.http.enabled=false`/`weft.aop.enabled=false`
     back-off where applicable.
