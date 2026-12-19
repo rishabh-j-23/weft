@@ -1,0 +1,3 @@
+dev.weft.autoconfigure.WeftAutoConfiguration
+dev.weft.autoconfigure.WeftWebAutoConfiguration
+dev.weft.autoconfigure.WeftAopAutoConfiguration

@@ -1,0 +1,89 @@
+package dev.weft.engine;
+
+import dev.weft.run.RunStatus;
+import dev.weft.run.StepStore;
+import dev.weft.workflow.StepType;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import java.time.Duration;
+
+/**
+ * Every metric goes through this class so names and tags stay consistent between
+ * the engine and the provisioned Grafana dashboard. Prometheus names are the
+ * dotted Micrometer names with '_' separators (weft.step.duration -> weft_step_duration_seconds).
+ */
+public class WeftMetrics {
+
+    private final MeterRegistry registry;
+
+    public WeftMetrics(MeterRegistry registry, StepStore steps) {
+        this.registry = registry;
+        Gauge.builder("weft.approvals.pending", steps, StepStore::countWaitingApproval)
+                .description("Approval steps currently waiting for a human decision")
+                .register(registry);
+    }
+
+    public void runCreated(String workflow) {
+        // Named "submitted", not "created": Micrometer's Prometheus naming convention
+        // drops a trailing "created" from counter names, which would export as weft_runs_total.
+        Counter.builder("weft.runs.submitted").tag("workflow", workflow).register(registry).increment();
+    }
+
+    public void runFinished(String workflow, RunStatus status) {
+        Counter.builder("weft.runs.finished").tag("workflow", workflow).tag("status", status.name())
+                .register(registry).increment();
+    }
+
+    public void stepSkipped(StepType type) {
+        Counter.builder("weft.steps.skipped").tag("type", type.wire()).register(registry).increment();
+    }
+
+    public void attempt(StepType type, String outcome) {
+        Counter.builder("weft.steps.attempts").tag("type", type.wire()).tag("outcome", outcome)
+                .register(registry).increment();
+    }
+
+    public void stepDuration(StepType type, String status, long durationMs) {
+        Timer.builder("weft.step.duration")
+                .description("Execution time of a single step attempt")
+                .publishPercentileHistogram()
+                .tag("type", type.wire())
+                .tag("status", status)
+                .register(registry)
+                .record(Duration.ofMillis(Math.max(0, durationMs)));
+    }
+
+    public void retry(StepType type, String reason) {
+        Counter.builder("weft.steps.retries").tag("type", type.wire()).tag("reason", reason)
+                .register(registry).increment();
+    }
+
+    public void staleCompletion() {
+        Counter.builder("weft.steps.stale_completions").register(registry).increment();
+    }
+
+    public void approvalRequested() {
+        Counter.builder("weft.approvals.requested").register(registry).increment();
+    }
+
+    public void approvalDecided(String decision, long waitMs) {
+        Counter.builder("weft.approvals.decisions").tag("decision", decision).register(registry).increment();
+        Timer.builder("weft.approval.wait")
+                .description("Time a run waited for a human approval decision")
+                .publishPercentileHistogram()
+                .tag("decision", decision)
+                .register(registry)
+                .record(Duration.ofMillis(Math.max(0, waitMs)));
+    }
+
+    public void llmUsage(String model, int promptTokens, int completionTokens, long costMicros) {
+        String safeModel = model == null ? "unknown" : model;
+        Counter.builder("weft.llm.tokens").tag("model", safeModel).tag("kind", "prompt")
+                .register(registry).increment(promptTokens);
+        Counter.builder("weft.llm.tokens").tag("model", safeModel).tag("kind", "completion")
+                .register(registry).increment(completionTokens);
+        Counter.builder("weft.llm.cost.micros").tag("model", safeModel).register(registry).increment(costMicros);
+    }
+}

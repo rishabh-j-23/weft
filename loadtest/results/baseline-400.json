@@ -1,6 +1,6 @@
 {
   "label": "baseline-400",
-  "startedAt": "2026-12-19T14:24:51.365Z",
+  "startedAt": "2026-12-19T17:03:49.021Z",
   "config": {
     "url": "http://localhost:8088",
     "runs": 400,
@@ -16,31 +16,31 @@
     "out": "loadtest/results/baseline-400.json",
     "apiKey": ""
   },
-  "wallMs": 9252.87,
-  "wallSeconds": 9.25,
-  "throughputRunsPerSecond": 43.23,
+  "wallMs": 5340.21,
+  "wallSeconds": 5.34,
+  "throughputRunsPerSecond": 74.9,
   "statusCounts": {
     "SUCCEEDED": 400
   },
   "submitLatencyMs": {
     "n": 400,
-    "min": 15.81,
-    "mean": 36.82,
-    "p50": 29.68,
-    "p90": 56.74,
-    "p95": 93.09,
-    "p99": 124.87,
-    "max": 146.38
+    "min": 17.56,
+    "mean": 41.71,
+    "p50": 37.48,
+    "p90": 61.16,
+    "p95": 81.05,
+    "p99": 109.3,
+    "max": 112.28
   },
   "endToEndLatencyMs": {
     "n": 400,
-    "min": 308,
-    "mean": 692.48,
-    "p50": 656.29,
-    "p90": 829.21,
-    "p95": 900.53,
-    "p99": 1015.01,
-    "max": 1037.81
+    "min": 169.32,
+    "mean": 377.69,
+    "p50": 368.71,
+    "p90": 470.39,
+    "p95": 487.43,
+    "p99": 514.55,
+    "max": 586.63
   },
   "approvalWaitMs": {
     "n": 0
@@ -49,22 +49,22 @@
     "triage": {
       "n": 400,
       "min": 0,
-      "mean": 0,
+      "mean": 0.01,
       "p50": 0,
       "p90": 0,
       "p95": 0,
       "p99": 0,
-      "max": 0
+      "max": 1
     },
     "lookup_order": {
       "n": 400,
-      "min": 21,
-      "mean": 28.36,
+      "min": 22,
+      "mean": 29.07,
       "p50": 28,
       "p90": 35,
-      "p95": 35,
-      "p99": 36,
-      "max": 39
+      "p95": 37,
+      "p99": 41,
+      "max": 54
     },
     "approval": {
       "n": 0
@@ -72,22 +72,22 @@
     "issue_refund": {
       "n": 400,
       "min": 25,
-      "mean": 35.53,
-      "p50": 35,
-      "p90": 43,
-      "p95": 45,
-      "p99": 51,
-      "max": 60
+      "mean": 44.01,
+      "p50": 42,
+      "p90": 55,
+      "p95": 61,
+      "p99": 80,
+      "max": 103
     },
     "reply": {
       "n": 400,
       "min": 0,
-      "mean": 0,
+      "mean": 0.01,
       "p50": 0,
       "p90": 0,
       "p95": 0,
       "p99": 0,
-      "max": 0
+      "max": 1
     }
   },
   "observedRetryEvents": 0,

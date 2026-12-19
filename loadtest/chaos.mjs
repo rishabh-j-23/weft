@@ -10,10 +10,13 @@
  *   <kill -9 the app, restart it>
  *   node loadtest/chaos.mjs resume-approval   # approve after restart, expect SUCCEEDED + 1 refund
  *
- *   node loadtest/chaos.mjs register-probe    # register a workflow with a slow HTTP step
+ *   node loadtest/chaos.mjs check-probe       # confirm the built-in crash-probe workflow is registered
  *   node loadtest/chaos.mjs start-probe       # run B: start it and wait until the step is RUNNING
  *   <kill -9 the app while the step is in flight, restart it>
  *   node loadtest/chaos.mjs await-probe       # expect lease_expired -> retry -> SUCCEEDED
+ *
+ * The crash-probe workflow (a slow 9 s HTTP step followed by an LLM step) is a Java
+ * Workflow bean in weft-demo; no runtime registration call is needed.
  *
  * State is kept in loadtest/results/chaos-state.json between invocations.
  */
@@ -132,40 +135,11 @@ async function resumeApproval() {
   if (done.status !== "SUCCEEDED") process.exitCode = 1;
 }
 
-const PROBE_WORKFLOW = {
-  name: "crash-probe",
-  description: "Chaos experiment: slow HTTP step used to hard-kill the app while work is in flight.",
-  steps: [
-    {
-      key: "slow_lookup",
-      name: "Slow CRM lookup",
-      type: "http",
-      retry: { maxAttempts: 3, initialDelayMs: 200, multiplier: 2.0, maxDelayMs: 1000 },
-      http: {
-        method: "GET",
-        url: "{{ baseUrl }}/api/demo/crm/orders/ORD-1042?delayMs=" + (flags.delayMs || "9000"),
-        timeoutSeconds: 20
-      }
-    },
-    {
-      key: "summarise",
-      name: "Summarise order",
-      type: "llm",
-      retry: { maxAttempts: 2, initialDelayMs: 200, multiplier: 2.0, maxDelayMs: 1000 },
-      llm: {
-        system: "You are a concise order summariser. Reply with strict JSON.",
-        prompt: "Summarise {{ steps.slow_lookup.output.item }} for order {{ input.orderId }}",
-        temperature: 0,
-        maxTokens: 120,
-        expectJson: true
-      }
-    }
-  ]
-};
-
-async function registerProbe() {
-  const saved = await call("POST", "/api/workflows", PROBE_WORKFLOW);
-  console.log(JSON.stringify({ name: saved.name, version: saved.version, steps: saved.steps.map((s) => s.key) }, null, 2));
+async function checkProbe() {
+  // crash-probe is a Java Workflow bean in weft-demo, published by WorkflowRegistrar
+  // at startup; this call only verifies that it is registered and shows its steps.
+  const wf = await call("GET", "/api/workflows/crash-probe");
+  console.log(JSON.stringify({ name: wf.name, description: wf.description, steps: wf.steps.map((s) => [s.key, s.type]) }, null, 2));
 }
 
 async function startProbe() {
@@ -199,10 +173,10 @@ async function awaitProbe() {
   if (!ok) process.exitCode = 1;
 }
 
-const commands = { "start-waiting": startWaiting, "resume-approval": resumeApproval, "register-probe": registerProbe, "start-probe": startProbe, "await-probe": awaitProbe };
+const commands = { "start-waiting": startWaiting, "resume-approval": resumeApproval, "check-probe": checkProbe, "start-probe": startProbe, "await-probe": awaitProbe };
 
 if (!commands[command]) {
-  console.error("usage: node loadtest/chaos.mjs <start-waiting|resume-approval|register-probe|start-probe|await-probe> [--url http://localhost:8088]");
+  console.error("usage: node loadtest/chaos.mjs <start-waiting|resume-approval|check-probe|start-probe|await-probe> [--url http://localhost:8088]");
   process.exit(2);
 }
 commands[command]().catch((e) => { console.error(e.message); process.exitCode = 1; });

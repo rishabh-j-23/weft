@@ -1,4 +1,4 @@
-target
+**/target
 .git
 .idea
 .vscode
@@ -7,3 +7,4 @@ docs
 loadtest
 README.md
 .github
+weft-notes

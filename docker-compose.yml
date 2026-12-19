@@ -1,5 +1,5 @@
-# Default: `docker compose up -d` starts PostgreSQL only (for running the app from
-# your IDE or `mvn spring-boot:run`). Full stack: `docker compose --profile full up -d --build`.
+# Default: `docker compose up -d` starts PostgreSQL only (for running the demo from
+# your IDE or `make run`). Full stack: `docker compose --profile full up -d --build`.
 #
 # Host ports were picked to avoid the usual suspects already running locally:
 #   Postgres 5433 (not 5432), app 8088 (not 8080), Grafana 3001 (not 3000).
