@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>weft control room</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230d1117'/><path d='M5 10h22M5 16h22M5 22h22' stroke='%2334d399' stroke-width='2.4'/><path d='M11 6v20M21 6v20' stroke='%2360a5fa' stroke-width='2.4'/></svg>">
+    <link rel="stylesheet" href="/weft/weft-dashboard.css">
+</head>
+<body data-accent="emerald" data-density="comfortable" data-layout="left-mid-detail">
+<header class="topbar">
+    <div class="brand">
+        <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+            <rect width="32" height="32" rx="7" fill="var(--accent-soft)"/>
+            <path d="M5 10h22M5 16h22M5 22h22" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M11 6v20M21 6v20" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round"/>
+        </svg>
+        <div class="brand-text">
+            <div class="brand-name" id="brandTitle">weft control room</div>
+            <div class="brand-tag">generic operations dashboard · every starter feature</div>
+        </div>
+    </div>
+    <div class="kpi-strip" id="kpiStrip" aria-live="polite"></div>
+    <div class="topbar-actions">
+        <span class="live-status" id="liveStatus" title="Polling status">connecting…</span>
+        <button type="button" class="ghost-btn" id="refreshBtn" title="Refresh all data now">Refresh</button>
+        <button type="button" class="ghost-btn" id="customizeBtn" title="Customize KPI cards, panels, theme, density and refresh rate">Customize</button>
+        <a class="ghost-btn" href="/actuator/prometheus" target="_blank" rel="noopener" title="Prometheus metrics (ADMIN role in secured apps)">Metrics</a>
+        <button type="button" class="ghost-btn auth-btn" id="accountBtn" title="Sign in, switch credentials or sign out"><span id="accountLabel">Sign in</span></button>
+    </div>
+</header>
+
+<main class="dashboard" id="dashboard">
+    <aside class="left-col" id="leftCol">
+        <section class="panel" id="panelSubmit">
+            <div class="panel-head">
+                <h2>Submit a run</h2>
+                <span class="chip subtle" id="submitWorkflowChip">workflow</span>
+            </div>
+            <label class="field-label" for="submitWorkflow">Workflow definition</label>
+            <select id="submitWorkflow"></select>
+            <label class="field-label" for="runInput">Input JSON</label>
+            <textarea id="runInput" rows="8" spellcheck="false" placeholder="{}"></textarea>
+            <div class="key-row">
+                <div class="key-field">
+                    <label class="field-label" for="idempotencyKey">Idempotency-Key</label>
+                    <input id="idempotencyKey" type="text" maxlength="200" spellcheck="false" autocomplete="off">
+                </div>
+                <button type="button" class="ghost-btn small" id="newKeyBtn" title="Generate a new Idempotency-Key">New key</button>
+            </div>
+            <label class="checkbox">
+                <input type="checkbox" id="autoKey" checked>
+                <span>Regenerate the key after each submit</span>
+            </label>
+            <button type="button" class="primary-btn" id="submitRunBtn">
+                <span class="btn-label">Submit run</span>
+                <span class="btn-spinner" aria-hidden="true"></span>
+            </button>
+            <p class="inline-error" id="submitError" role="alert"></p>
+            <p class="hint">Workflow, input and an optional <code>Idempotency-Key</code> go straight to
+                <code>POST /api/runs</code>. The API's security rules apply (RUNNER or ADMIN when secured).</p>
+        </section>
+
+        <section class="panel" id="panelWorkflows">
+            <div class="panel-head">
+                <h2>Workflows</h2>
+                <div class="head-actions">
+                    <span class="chip subtle" id="workflowCount">0</span>
+                    <button type="button" class="ghost-btn small" id="newWorkflowBtn" title="Start a new workflow JSON template">New JSON</button>
+                </div>
+            </div>
+            <div class="workflow-list" id="workflowList"></div>
+            <details class="json-editor" id="workflowEditorWrap">
+                <summary>Workflow definition JSON — inspect, register or update <span class="tag-admin">ADMIN</span></summary>
+                <textarea id="workflowJson" rows="13" spellcheck="false" placeholder="{}"></textarea>
+                <div class="editor-actions">
+                    <button type="button" class="ghost-btn small" id="resetWorkflowJsonBtn" title="Reset editor to the loaded definition">Reset</button>
+                    <button type="button" class="primary-btn small" id="registerWorkflowBtn">Register / update</button>
+                </div>
+                <p class="inline-error" id="workflowMsg" role="alert"></p>
+                <p class="hint">Strict JSON is validated on the server. Registering an existing name publishes a new version; in-flight runs keep their snapshot. Tool steps must name handlers already registered in the app.</p>
+            </details>
+        </section>
+    </aside>
+
+    <section class="panel runs-col" id="panelRuns">
+        <div class="panel-head">
+            <h2>Runs</h2>
+            <div class="filters" id="statusFilters">
+                <button type="button" class="filter active" data-status="">All</button>
+                <button type="button" class="filter" data-status="RUNNING">Running</button>
+                <button type="button" class="filter" data-status="WAITING_APPROVAL">Awaiting approval</button>
+                <button type="button" class="filter" data-status="SUCCEEDED">Succeeded</button>
+                <button type="button" class="filter" data-status="FAILED">Failed</button>
+            </div>
+        </div>
+        <div class="runs-toolbar">
+            <input id="runSearch" type="search" placeholder="Search id, workflow, input, error…" aria-label="Search runs" spellcheck="false">
+            <select id="runLimit" aria-label="Runs per request">
+                <option value="20">20</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
+                <option value="200">200</option>
+            </select>
+        </div>
+        <div class="runs-meta" id="runsMeta"></div>
+        <div class="runs-list" id="runsList">
+            <div class="empty">Connect to the API to load runs.</div>
+        </div>
+    </section>
+
+    <section class="panel detail-col" id="panelDetail">
+        <div class="empty tall" id="detailEmpty">
+            <div class="empty-mark">⌕</div>
+            <h3>Select a run</h3>
+            <p>Inspect its step timeline, attempt history, outputs, approval policy and votes, retries, and append-only audit log.</p>
+        </div>
+        <div id="runDetail" hidden></div>
+    </section>
+</main>
+
+<div class="all-hidden" id="allHidden" hidden>
+    <strong>All panels are hidden.</strong>
+    <span>Open <button type="button" class="link-btn" id="allHiddenCustomize">Customize</button> to bring panels back, or reset to defaults.</span>
+</div>
+
+<!-- Customize drawer -->
+<div class="overlay drawer-overlay" id="customizeOverlay" hidden>
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="customizeTitle">
+        <div class="drawer-head">
+            <div>
+                <h2 id="customizeTitle">Customize dashboard</h2>
+                <p class="drawer-sub">Changes apply live and are saved in this browser only.</p>
+            </div>
+            <button type="button" class="ghost-btn small" id="customizeClose" aria-label="Close customization">Close</button>
+        </div>
+        <div class="drawer-body">
+            <section class="cfg-section">
+                <div class="cfg-title">Appearance</div>
+                <label class="field-label" for="cfgTitle">Dashboard title</label>
+                <input id="cfgTitle" type="text" maxlength="80" spellcheck="false">
+                <div class="cfg-row">
+                    <div>
+                        <label class="field-label" for="cfgAccent">Accent theme</label>
+                        <select id="cfgAccent">
+                            <option value="emerald">Emerald</option>
+                            <option value="blue">Blue</option>
+                            <option value="violet">Violet</option>
+                            <option value="amber">Amber</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="field-label" for="cfgDensity">Density</label>
+                        <select id="cfgDensity">
+                            <option value="comfortable">Comfortable</option>
+                            <option value="compact">Compact</option>
+                        </select>
+                    </div>
+                </div>
+            </section>
+
+            <section class="cfg-section">
+                <div class="cfg-title">Refresh &amp; data</div>
+                <label class="field-label" for="cfgRefresh">Auto-refresh interval</label>
+                <select id="cfgRefresh">
+                    <option value="0">Off (manual refresh only)</option>
+                    <option value="1000">Every 1 second</option>
+                    <option value="2000">Every 2 seconds</option>
+                    <option value="5000">Every 5 seconds</option>
+                    <option value="10000">Every 10 seconds</option>
+                    <option value="30000">Every 30 seconds</option>
+                </select>
+                <label class="checkbox cfg-check">
+                    <input type="checkbox" id="cfgShowStats">
+                    <span>Show KPI summary strip</span>
+                </label>
+            </section>
+
+            <section class="cfg-section">
+                <div class="cfg-title">Panels</div>
+                <p class="cfg-note">Hide panels you don't need; the layout reflows to the remaining ones.</p>
+                <div class="cfg-panels">
+                    <label class="cfg-check"><input type="checkbox" data-panel-toggle="submit"><span>Submit a run</span></label>
+                    <label class="cfg-check"><input type="checkbox" data-panel-toggle="workflows"><span>Workflows</span></label>
+                    <label class="cfg-check"><input type="checkbox" data-panel-toggle="runs"><span>Runs</span></label>
+                    <label class="cfg-check"><input type="checkbox" data-panel-toggle="detail"><span>Run inspector</span></label>
+                </div>
+            </section>
+
+            <section class="cfg-section">
+                <div class="cfg-title">KPI cards</div>
+                <p class="cfg-note">Toggle visibility and reorder with the arrows. Extension stats from <code>/api/stats</code> appear here automatically.</p>
+                <div class="kpi-config-list" id="kpiConfigList"></div>
+            </section>
+        </div>
+        <div class="drawer-foot">
+            <button type="button" class="ghost-btn" id="cfgReset">Reset to defaults</button>
+            <span class="drawer-foot-note">Saved locally · no server config</span>
+        </div>
+    </aside>
+</div>
+
+<!-- Auth overlay -->
+<div class="overlay auth-overlay" id="authOverlay" hidden>
+    <form class="auth-card" id="authForm" autocomplete="off">
+        <div class="auth-title">Connect to the weft API</div>
+        <p class="auth-sub">Choose how this browser authenticates. Credentials or tokens are sent only to this app's
+            API and are stored in this browser when <em>Remember</em> is checked.</p>
+        <div class="auth-tabs" role="tablist" aria-label="Authentication mode">
+            <button type="button" class="auth-tab active" data-auth-mode="basic" role="tab">HTTP Basic</button>
+            <button type="button" class="auth-tab" data-auth-mode="bearer" role="tab">Bearer / JWT</button>
+            <button type="button" class="auth-tab" data-auth-mode="apikey" role="tab">API key</button>
+        </div>
+
+        <div class="auth-fields" data-auth-panel="basic">
+            <label class="field-label" for="authUser">Username</label>
+            <input id="authUser" type="text" autocomplete="username" spellcheck="false">
+            <label class="field-label" for="authPass">Password</label>
+            <input id="authPass" type="password" autocomplete="current-password">
+        </div>
+        <div class="auth-fields" data-auth-panel="bearer" hidden>
+            <label class="field-label" for="authToken">Bearer token</label>
+            <textarea id="authToken" rows="3" spellcheck="false" placeholder="eyJhbGciOi…"></textarea>
+        </div>
+        <div class="auth-fields" data-auth-panel="apikey" hidden>
+            <label class="field-label" for="authApiKey">API key</label>
+            <input id="authApiKey" type="text" spellcheck="false" autocomplete="off">
+            <p class="hint">Sent as <code>X-API-Key</code> on mutating requests (legacy <code>weft.api-key</code> mode).</p>
+        </div>
+
+        <label class="checkbox auth-remember">
+            <input type="checkbox" id="authRemember" checked>
+            <span>Remember in this browser (localStorage)</span>
+        </label>
+        <p class="inline-error" id="authError" role="alert"></p>
+        <div class="auth-actions">
+            <button type="button" class="ghost-btn small" id="authSignOut" hidden>Sign out</button>
+            <button type="button" class="ghost-btn small" id="authAnonBtn" title="Try the API without credentials (open or unsecured mode)">Use without credentials</button>
+            <span class="spacer"></span>
+            <button type="button" class="ghost-btn small" id="authCancel" hidden>Cancel</button>
+            <button type="submit" class="primary-btn small" id="authSubmit">Sign in</button>
+        </div>
+        <p class="auth-hint">Host apps choose the scheme: <code>weft.security.mode=basic|jwt</code> for the Spring Security
+            starter, or the legacy shared API key. The bundled demo accounts (<code>requester</code>, <code>reviewer</code>,
+            <code>finance</code>, <code>admin</code>) use password = username.</p>
+    </form>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="/weft/weft-dashboard.js"></script>
+</body>
+</html>

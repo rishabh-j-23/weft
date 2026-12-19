@@ -116,7 +116,7 @@
 
     async function api(path, options) {
         const opts = Object.assign({ headers: {} }, options || {});
-        opts.headers = Object.assign({ Accept: "application/json" }, opts.headers);
+        opts.headers = Object.assign({ Accept: "application/json", "X-Requested-With": "XMLHttpRequest" }, opts.headers);
         if (opts.body) opts.headers["Content-Type"] = "application/json";
         if (state.auth) opts.headers.Authorization = "Basic " + state.auth.basic;
         const response = await fetch(path, opts);
@@ -234,7 +234,7 @@
 
     async function verifyCredentials(username, password) {
         const basic = toBasic(username, password);
-        const response = await fetch("/api/stats", { headers: { Accept: "application/json", Authorization: "Basic " + basic } });
+        const response = await fetch("/api/stats", { headers: { Accept: "application/json", "X-Requested-With": "XMLHttpRequest", Authorization: "Basic " + basic } });
         if (response.status === 401) throw new Error("Wrong username or password.");
         if (!response.ok) throw new Error("Sign in failed (" + response.status + ")");
         return basic;

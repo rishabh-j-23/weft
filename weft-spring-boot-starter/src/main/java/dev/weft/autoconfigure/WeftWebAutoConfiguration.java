@@ -29,8 +29,10 @@ import org.springframework.web.servlet.DispatcherServlet;
  * request-id correlation, the error envelope, and optional API-key protection.
  *
  * <p>Disable it with {@code weft.http.enabled=false} to embed the engine in a worker
- * application that exposes no weft endpoints at all. The static dashboard belongs to
- * the demo application, not to the starter.
+ * application that exposes no weft endpoints at all. The optional web layer also ships
+ * the generic, customizable operations dashboard at {@code /weft/}
+ * ({@code classpath:/META-INF/resources/weft/}); it talks only to the public JSON API so
+ * it works in any host application using the starter.
  */
 @AutoConfiguration(after = WeftAutoConfiguration.class)
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)

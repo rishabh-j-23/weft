@@ -5,6 +5,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -40,6 +41,24 @@ public abstract class AbstractEndToEndIT {
 
     @BeforeEach
     void resetRunState() {
-        jdbc.sql("TRUNCATE runs, demo_refunds RESTART IDENTITY CASCADE").update();
+        // A worker from the previous test may still be committing an in-flight step; TRUNCATE
+        // needs an exclusive lock and can deadlock with that transition. PostgreSQL aborts
+        // one side, so simply retry the cleanup briefly until in-flight work drains.
+        for (int attempt = 1; ; attempt++) {
+            try {
+                jdbc.sql("TRUNCATE runs, demo_refunds RESTART IDENTITY CASCADE").update();
+                return;
+            } catch (PessimisticLockingFailureException e) {
+                if (attempt >= 40) {
+                    throw e;
+                }
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+            }
+        }
     }
 }

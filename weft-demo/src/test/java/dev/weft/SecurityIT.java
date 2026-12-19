@@ -128,9 +128,27 @@ class SecurityIT extends AbstractEndToEndIT {
         assertThat(wrongPassword.getStatusCode().value()).isEqualTo(401);
         assertThat(wrongPassword.getBody().path("error").path("code").asText()).isEqualTo("UNAUTHORIZED");
 
-        // Public surface: dashboard assets, health probe, demo stand-in systems.
+        // Dashboard/fetch clients opt out of the browser's native Basic-auth prompt: they send
+        // X-Requested-With and receive the same JSON 401 without a WWW-Authenticate challenge.
+        HttpHeaders ajax = headers(null, null, null);
+        ajax.set("X-Requested-With", "XMLHttpRequest");
+        ResponseEntity<JsonNode> ajax401 = rest.exchange("/api/stats", HttpMethod.GET, new HttpEntity<>(ajax), JsonNode.class);
+        assertThat(ajax401.getStatusCode().value()).isEqualTo(401);
+        assertThat(ajax401.getBody().path("error").path("code").asText()).isEqualTo("UNAUTHORIZED");
+        assertThat(ajax401.getHeaders().getFirst("WWW-Authenticate")).isNull();
+
+        // Public surface: dashboard assets, bundled generic operations dashboard, health probe, demo stand-ins.
         assertThat(rest.getForEntity("/", String.class).getStatusCode().value()).isEqualTo(200);
         assertThat(rest.getForEntity("/app.js", String.class).getStatusCode().value()).isEqualTo(200);
+        ResponseEntity<String> controlRoom = rest.getForEntity("/weft", String.class);
+        assertThat(controlRoom.getStatusCode().value()).isEqualTo(200);
+        assertThat(controlRoom.getBody()).contains("weft control room").contains("weft-dashboard.js")
+                .contains("Customize dashboard");
+        ResponseEntity<String> controlRoomJs = rest.getForEntity("/weft/weft-dashboard.js", String.class);
+        assertThat(controlRoomJs.getStatusCode().value()).isEqualTo(200);
+        assertThat(controlRoomJs.getBody()).contains("Idempotency-Key").contains("/api/runs")
+                .contains("/retry").contains("/decision").contains("/api/workflows");
+        assertThat(rest.getForEntity("/weft/weft-dashboard.css", String.class).getStatusCode().value()).isEqualTo(200);
         assertThat(rest.getForEntity("/actuator/health", String.class).getStatusCode().value()).isEqualTo(200);
         assertThat(getAs("/api/demo/orders", null).getStatusCode().value()).isEqualTo(200);
     }
@@ -178,6 +196,13 @@ class SecurityIT extends AbstractEndToEndIT {
         assertThat(waiting.path("createdBy").asText()).isEqualTo(REQUESTER);
         String approvalStepId = step(waiting, "approval").path("id").asText();
         assertThat(step(waiting, "approval").path("approvalDecisions")).isEmpty();
+        // Approval policy from the run snapshot is exposed to dashboards/UIs.
+        assertThat(step(waiting, "approval").path("approvalsRequired").asInt()).isEqualTo(2);
+        assertThat(step(waiting, "approval").path("separationOfDuties").asBoolean()).isTrue();
+        assertThat(step(waiting, "approval").path("approvalTimeoutSeconds").asInt()).isEqualTo(3600);
+        java.util.List<String> eligible = new java.util.ArrayList<>();
+        step(waiting, "approval").path("approverRoles").forEach(n -> eligible.add(n.asText()));
+        assertThat(eligible).containsExactly("REVIEWER", "FINANCE");
 
         // The requester has no REVIEWER/FINANCE role: 403 ROLE_REQUIRED.
         ResponseEntity<JsonNode> requesterDecision = decide(runId, approvalStepId, REQUESTER, "approve", "self");

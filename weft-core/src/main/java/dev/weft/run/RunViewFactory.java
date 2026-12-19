@@ -62,16 +62,21 @@ public class RunViewFactory {
                     : null;
             Integer approvalsRequired = null;
             List<String> approverRoles = null;
+            Boolean separationOfDuties = null;
+            Integer approvalTimeoutSeconds = null;
             if (definition != null && definition.type() == StepType.APPROVAL) {
                 ApprovalConfig policy = definition.approval();
                 approvalsRequired = policy == null ? 1 : policy.effectiveRequiredApprovals();
                 approverRoles = policy == null ? List.of() : policy.approverRolesOrEmpty();
+                separationOfDuties = policy != null && policy.separationOfDutiesEnabled();
+                approvalTimeoutSeconds = policy == null ? 3600 : policy.timeoutOrDefault();
             }
             stepDetails.add(new StepDetail(
                     step.id(), step.stepKey(), name, step.stepIndex(), step.type(), step.status(),
                     step.attempt(), step.maxAttempts(), step.scheduledAt(), step.startedAt(), step.finishedAt(),
                     step.durationMs(), step.output(), step.error(), step.approvalPrompt(), step.approvalExpiresAt(),
-                    step.approvedBy(), step.decidedAt(), approvalsRequired, approverRoles, llm,
+                    step.approvedBy(), step.decidedAt(), approvalsRequired, approverRoles, separationOfDuties,
+                    approvalTimeoutSeconds, llm,
                     decisionsByStep.getOrDefault(step.id(), List.of()),
                     attemptsByStep.getOrDefault(step.id(), List.of())));
         }

@@ -17,7 +17,7 @@ optional Spring Security starter wires HTTP Basic or OAuth2/JWT into the API. Th
 | Module | What it is |
 |---|---|
 | **`weft-core`** | Engine, stores, workflow model + Java DSL, approval authorization, tool SPI, sandboxed SpEL expressions, Flyway migrations. No web layer. |
-| **`weft-spring-boot-starter`** | Spring Boot auto-configuration (every bean overridable), optional JSON HTTP API, `@AgentTool` discovery, and a Spring AOP aspect that times/instruments tool calls. |
+| **`weft-spring-boot-starter`** | Spring Boot auto-configuration (every bean overridable), optional JSON HTTP API, `@AgentTool` discovery, a Spring AOP aspect that times/instruments tool calls, and the bundled customizable **`/weft/` operations dashboard**. |
 | **`weft-spring-security-starter`** | Optional Spring Security auto-configuration: stateless filter chain, HTTP Basic or OAuth2 resource server (JWT), JSON 401/403, endpoint role gates, and the `PrincipalResolver` that feeds authenticated identities into approval policies. |
 | **`weft-demo`** | Sample app built on both starters: `refund-triage` and `crash-probe` as Java workflow beans, tools using `RestClient`, sign-in dashboard, demo accounts, stand-in CRM/refunds endpoints, actuator, integration tests. |
 
@@ -39,7 +39,8 @@ docker compose --profile full up -d --build
 
 | URL | What |
 |---|---|
-| http://localhost:8088 | Demo dashboard (sign in as a demo user, launch scenarios, approve as two approvers, inspect steps/attempts/events) |
+| http://localhost:8088 | Demo dashboard (sign in as a demo user, launch scenarios, approve as two approvers, inspect steps/attempts/events; **Ops console** link in the header) |
+| http://localhost:8088/weft/ | Generic, customizable operations dashboard shipped by the starter: submit/inspect runs, approve/reject, retry failed steps, inspect/register workflows, stats/audit/LLM usage, KPI/panel/theme customization |
 | http://localhost:8088/actuator/health | Public health probe (liveness/readiness groups) |
 | http://localhost:8088/actuator/prometheus | Micrometer/Prometheus metrics — ADMIN only; Prometheus is configured with the admin credentials |
 | http://localhost:9090 | Prometheus (scrapes `app:8088` every 5 s using HTTP Basic) |
@@ -71,6 +72,27 @@ checks the password on every request; this is for local demonstration only. Real
 </tr>
 </table>
 
+### Generic operations dashboard (`/weft/`)
+
+Every app using `weft-spring-boot-starter` (demo, expense-approval consumer, or your own Boot app) serves a
+dependency-free operations dashboard at `/weft/` — no demo coupling, only the public weft API. It works with
+HTTP Basic, Bearer/JWT tokens, the legacy API key, or open/unsecured apps.
+
+- **Manage runs:** submit any workflow with JSON input and `Idempotency-Key`, filter/search runs, inspect steps,
+  attempt history, outputs, LLM usage, step outputs, errors, and the append-only audit log.
+- **Manage approvals:** policy banner from the run snapshot (eligible roles, distinct-approver quorum, separation
+  of duties, timeout), vote list with subjects/roles, comment + approve/reject actions.
+- **Manage failures:** retry the failed step of a `FAILED` run (ADMIN) right from the inspector.
+- **Manage workflows:** inspect definitions, JSON editor to register/update a workflow version, start from a
+  template.
+- **Customize everything:** show/hide/reorder KPI cards (core stats + any `StatsExtension` fields such as
+  `refundsInLedger`), show/hide panels with automatic layout reflow, title, accent theme (emerald/blue/violet/amber),
+  density, auto-refresh interval — persisted per browser in `localStorage`, reset to defaults anytime.
+
+![Generic weft operations dashboard](docs/screenshots/05-control-room.png)
+
+![Dashboard customization drawer](docs/screenshots/06-control-room-customized.png)
+
 ![Provisioned Grafana dashboard](docs/screenshots/04-grafana.png)
 
 ## Add it to your Spring Boot app
@@ -82,13 +104,13 @@ The library modules are published to **GitHub Packages** by the `Publish package
 <dependency>
     <groupId>dev.weft</groupId>
     <artifactId>weft-spring-boot-starter</artifactId>
-    <version>1.1.0</version>
+    <version>1.2.0</version>
 </dependency>
 <!-- optional: HTTP API security, PrincipalResolver, approval-role enforcement over HTTP -->
 <dependency>
     <groupId>dev.weft</groupId>
     <artifactId>weft-spring-security-starter</artifactId>
-    <version>1.1.0</version>
+    <version>1.2.0</version>
 </dependency>
 ```
 
@@ -230,6 +252,7 @@ code-level walkthrough.
 | **Retries with exponential backoff + jitter** | Per-step policy (`maxAttempts`, `initialDelayMs`, `multiplier`, `maxDelayMs`); only transient errors retry. Delays are persisted as `scheduled_at`. |
 | **Durable human approval + policy** | `approval` steps park the run (`WAITING_APPROVAL`) with no lease/worker; eligible roles, quorum of distinct approvers, separation of duties, rejection veto, timeout, and per-vote audit (`approval_decisions`). |
 | **Operator retry of failed steps** | `POST /api/runs/{runId}/retry` (ADMIN) re-queues the `FAILED` step of a `FAILED` run with a fresh attempt budget while keeping the attempt counter (fencing token) and committed prior outputs; failed approval steps restart a fresh decision round. Records `step.retry_requested` and `weft_steps_manual_retries_total`. |
+| **Customizable operations dashboard** | Bundled at `/weft/` by the boot starter (static HTML/CSS/JS, zero dependencies, API-only): manage runs, approvals, retries, workflows, stats/extensions, audit/LLM usage; customize KPI cards (show/hide/reorder), panels, title, accent, density, refresh interval; works with Basic, JWT bearer, API key or open APIs. |
 | **Java workflow DSL** | `Workflow.named(...).step("key", s -> s.llm(...) / .http(...) / .approval(...).approvers(...).requiredApprovals(...).separationOfDuties(true) / .tool(...))` builds the same validated, snapshotted `WorkflowDefinition` as JSON. |
 | **Typed Java tools + AOP** | `@AgentTool` methods receive `StepContext` with typed `input(Class)` / `output(stepKey, Class)` conversion via Jackson records. `AgentToolAspect` adds `weft.tool_*` counters/timers and timing logs around the proxy call. |
 | **Spring Security integration** | Optional `weft-spring-security-starter`: stateless Basic or OAuth2/JWT, JSON 401/403 envelopes, endpoint role gates, `PrincipalResolver`; approval roles/SoD are enforced inside `ApprovalService`, not just at the URL. |
@@ -351,10 +374,12 @@ server filter chain.
     high-risk language forces approval and rejection has no side effect, idempotent resubmission, 12 concurrent
     runs get distinct refunds, structured correlated errors + unknown-tool rejection, health/metrics/dashboard/
     stats/workflows served.
-  - `SecurityIT` (5): public static assets/health/demo stand-ins vs JSON 401 with request id, wrong password 401,
-    endpoint role gates (finance cannot submit, requester cannot register workflows, admin can, Prometheus requires
-    admin), full two-approver flow over HTTP with 403 `ROLE_REQUIRED` for the requester, self-approval blocked by
-    SoD for a reviewer who submitted their own run, reviewer rejection via HTTP.
+  - `SecurityIT` (5): public static assets/health/demo stand-ins and bundled `/weft/` assets vs JSON 401 with
+    request id (including the no-`WWW-Authenticate` Ajax variant that avoids browser Basic prompts), wrong password
+    401, endpoint role gates (finance cannot submit, requester cannot register workflows, admin can, Prometheus
+    requires admin), full two-approver flow over HTTP with `403 ROLE_REQUIRED` for the requester and the
+    approval-policy fields (`approvalsRequired`, `approverRoles`, `separationOfDuties`, `approvalTimeoutSeconds`),
+    self-approval blocked by SoD for a reviewer who submitted their own run, reviewer rejection via HTTP.
   - `JwtSecurityIT` (2): real RS256 bearer tokens verified against an embedded JWKS endpoint in `mode=jwt` — 401
     JSON envelope without Basic challenge, malformed token 401, `roles`/`groups`/`scope` claims mapped to endpoint
     roles (`RUNNER` submits, `FINANCE`-only 403, Prometheus ADMIN-only), and a two-approver flow where JWT
@@ -466,6 +491,12 @@ schema, error codes, metrics, and environment variables are in [docs/API.md](doc
 - **Manual retry preserves fencing:** a retried step keeps its attempt counter and gains additional allowed
   attempts (`max_attempts`), so a stale result from before the retry is still fenced and history remains monotonic.
   Failed approval steps restart cleanly by clearing the previous round's votes (events retain the audit trail).
+- **Generic customizable dashboard lives in the starter:** `/weft/` is static, dependency-free HTML/CSS/JS that calls
+  only the public JSON API; it adds no server-side state (preferences are per-browser) and works with any auth mode
+  the host configures. The demo's `/` dashboard remains the curated showcase.
+- **Ajax 401 responses skip the Basic challenge:** the security starter omits `WWW-Authenticate` when a request
+  carries `X-Requested-With: XMLHttpRequest`, so dashboard fetches get a JSON 401 instead of hanging on the
+  browser's native Basic-auth dialog; regular requests and curl still receive the challenge header.
 - **PostgreSQL as queue + state store:** one dependency gives ACID state transitions, `SKIP LOCKED` claiming,
   partial indexes, JSONB, and the audit log in the same transaction. Claiming and state changes can never
   disagree.
@@ -522,6 +553,12 @@ This is a focused framework + demo, not a platform. Things it deliberately does 
 - **Known zero-event metric series only** — common zero-event counters (runs finished by status are handled in
   the Grafana queries with `or vector(0)`; engine attempt/retry/skip/vote/decision/retry counters are pre-registered
   at 0). Histograms for steps or approval wait still show "No data" until the first observation.
+- **Dashboard customization is browser-local** — the `/weft/` dashboard has no server-side saved views, user
+  profiles, or role-aware UI hiding; preferences live in `localStorage` and admin actions are enforced by the API
+  (a non-admin sees a Forbidden error). "Remember in this browser" stores Basic credentials or bearer tokens in
+  browser storage; leave it unchecked for session-only storage, or use the demo's local accounts only. There is
+  still no user/role administration UI or workflow delete (the API has no delete endpoint; register a new version
+  instead).
 
 ## Repository map
 
@@ -545,7 +582,7 @@ weft-core/                      engine + workflow model/DSL + approval authoriza
     workflow/dsl/               Workflow, StepBuilder — the Java DSL
     tool/                       StepContext, StepHandler, ToolRegistry, ToolExecutor, ToolException
   src/main/resources/db/migration/V1__init.sql, V2__approval_authorization.sql
-weft-spring-boot-starter/       auto-configuration + optional HTTP API + @AgentTool AOP (library jar)
+weft-spring-boot-starter/       auto-configuration + optional HTTP API + @AgentTool AOP + ops dashboard (library jar)
   src/main/java/dev/weft/
     autoconfigure/              WeftAutoConfiguration, WeftWebAutoConfiguration, WeftAopAutoConfiguration,
                                 AgentToolScanner, WorkflowRegistrar
@@ -554,10 +591,12 @@ weft-spring-boot-starter/       auto-configuration + optional HTTP API + @AgentT
     web/                        RunController, WorkflowController, StatsController, StatsExtension,
                                 ApiExceptionHandler, RequestIdFilter, ApiKeyInterceptor, WeftWebConfig,
                                 PrincipalResolver
-  src/main/resources/META-INF/spring/...AutoConfiguration.imports
+  src/main/resources/
+    META-INF/spring/...AutoConfiguration.imports
+    META-INF/resources/weft/    index.html, weft-dashboard.css, weft-dashboard.js (generic customizable dashboard at /weft/)
 weft-spring-security-starter/   optional Spring Security integration (library jar)
   src/main/java/dev/weft/security/
-    WeftSecurityAutoConfiguration (filter chain, JSON 401/403, endpoint role gates, resolver)
+    WeftSecurityAutoConfiguration (filter chain, JSON 401/403, endpoint role gates, resolver; Ajax 401 skips Basic challenge)
     WeftSecurityProperties, SecurityContextPrincipalResolver, WeftJwtAuthenticationConverter
   src/main/resources/META-INF/spring/...AutoConfiguration.imports
 weft-demo/                      sample Spring Boot app built on both starters (executable jar)
@@ -566,7 +605,7 @@ weft-demo/                      sample Spring Boot app built on both starters (e
     WorkflowConfiguration       refund-triage (2-approver policy) and crash-probe as @Bean Workflow DSL definitions
     tools/                      CrmTools, RefundTools (@AgentTool + RestClient), typed records, ToolNames
     DemoController, DemoData, DemoOrder, DemoRefundStore (contributes refundsInLedger to /api/stats)
-  src/main/resources/           application.yml, logback-spring.xml, static/ dashboard (sign-in, vote progress)
+  src/main/resources/           application.yml, logback-spring.xml, static/ demo dashboard (sign-in, vote progress, Ops console link)
   src/test/java/dev/weft/       EngineIT, ApprovalAuthorizationIT, EndToEndIT, SecurityIT, JwtSecurityIT,
                                 ManualRetryIT, MultiInstanceIT, ApiKeySecurityIT + Testcontainers support
 loadtest/                       loadtest.mjs, chaos.mjs (Basic-auth aware), results/*.json (raw evidence)
@@ -586,7 +625,7 @@ levels, and has its own tests and README.
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module map, state machines, SQL, fencing, worker path, approval authorization, security architecture, Java DSL + `@AgentTool` execution, auto-configuration, decisions and limitations |
 | [docs/INTERNALS.md](docs/INTERNALS.md) | Code-level walkthrough: startup order, bean graph, request/worker paths, transaction and fencing protocol, approval decision internals, security filter chain, tool proxy/AOP mechanics, data shapes, extension recipes, debugging playbook, invariants |
-| [docs/API.md](docs/API.md) | Every endpoint, Java DSL/tool API, approval policy fields, Spring Security modes, workflow JSON schema, expressions, statuses, events, error codes, metrics, properties |
+| [docs/API.md](docs/API.md) | Every endpoint, bundled `/weft/` dashboard, Java DSL/tool API, approval policy fields, Spring Security modes, workflow JSON schema, expressions, statuses, events, error codes, metrics, properties |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Method (including the Basic-auth performance note), raw results, crash experiments A/B/C, database footprint, caveats |
 
 ## License

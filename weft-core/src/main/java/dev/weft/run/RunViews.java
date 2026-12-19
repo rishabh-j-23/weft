@@ -48,6 +48,8 @@ public final class RunViews {
             Instant decidedAt,
             Integer approvalsRequired,
             List<String> approverRoles,
+            Boolean separationOfDuties,
+            Integer approvalTimeoutSeconds,
             LlmUsageView llm,
             List<ApprovalDecisionView> approvalDecisions,
             List<AttemptDetail> attempts) {

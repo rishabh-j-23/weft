@@ -29,7 +29,8 @@ names are given without line numbers because those move.
 | Error type | `ApiException` (core, `api`) | `int status`, `String code`, factories incl. `forbidden`; no `spring-web` |
 | Auto-config | `WeftAutoConfiguration`, `WeftWebAutoConfiguration`, `WeftAopAutoConfiguration`, `AgentToolScanner`, `WorkflowRegistrar` (starter, `autoconfigure`); `WeftSecurityAutoConfiguration` (security) | conditional bean definitions, tool discovery, workflow publishing, stateless security chain + resolver |
 | Tool annotation / AOP | `AgentTool` (starter, `tool`), `AgentToolAspect` (starter, `aop`) | runtime method annotation; `@Around("@annotation(tool)")` metrics + logs, registry fallback |
-| Web | `RunController`, `WorkflowController`, `StatsController`, `StatsExtension`, `ApiExceptionHandler`, `RequestIdFilter`, `ApiKeyInterceptor`, `WeftWebConfig`, `PrincipalResolver` (starter, `web`) | REST endpoints, error envelope, correlation id, optional legacy API key, principal SPI |
+| Web | `RunController`, `WorkflowController`, `StatsController`, `StatsExtension`, `ApiExceptionHandler`, `RequestIdFilter`, `ApiKeyInterceptor`, `WeftWebConfig`, `PrincipalResolver` (starter, `web`) | REST endpoints, error envelope, correlation id, optional legacy API key, principal SPI, `/weft` redirects |
+| Dashboard | `META-INF/resources/weft/index.html`, `weft-dashboard.css`, `weft-dashboard.js` (starter resources) | generic customizable operations dashboard served at `/weft/`; calls only the public JSON API; no server code |
 | Demo | `WeftDemoApplication`, `DemoSecurityConfiguration`, `WorkflowConfiguration`, `DemoController`, `DemoData`, `DemoOrder`, `DemoRefundStore`, `tool`.* records and `CrmTools`/`RefundTools` (demo) | Java workflows, `@AgentTool` tools over `RestClient`, stand-in CRM/refunds, in-memory demo users, sign-in dashboard |
 
 Build layout: parent `pom.xml` (packaging `pom`) → `weft-core` → `weft-spring-boot-starter` →
@@ -602,9 +603,12 @@ the classpath) and weft's own `RequestIdFilter`.
    `req=%X{requestId:-}`.
 2. **Spring Security filter chain** (`WeftSecurityAutoConfiguration`): stateless (`SessionCreationPolicy.STATELESS`),
    CSRF disabled, JSON entry point/access-denied handler returning the error envelope with `requestId` from MDC;
-   `401` includes `WWW-Authenticate: Basic realm="weft"` only in `mode=basic`. Public assets/health/info/demo
-   stand-ins are `permitAll`; `POST /api/workflows` requires `ADMIN`, `POST /api/runs` requires `RUNNER` or
-   `ADMIN`, other `/api/**` requires authentication, other `/actuator/**` requires `ADMIN`.
+   `401` includes `WWW-Authenticate: Basic realm="weft"` in `mode=basic`, except when the request carries
+   `X-Requested-With: XMLHttpRequest` (fetch/XHR clients such as the bundled dashboard get a plain JSON 401 so the
+   browser's native Basic-auth dialog is not triggered). Public assets (`/`, `/index.html`, `/app.js`,
+   `/styles.css`, `/favicon.ico`, `/error`), the bundled dashboard (`/weft`, `/weft/**`), health/info, and demo
+   stand-ins are `permitAll`; `POST /api/workflows` and `POST /api/runs/*/retry` require `ADMIN`, `POST /api/runs`
+   requires `RUNNER` or `ADMIN`, other `/api/**` requires authentication, other `/actuator/**` requires `ADMIN`.
    `mode=basic` authenticates with `httpBasic()` against the app's `UserDetailsService`; `mode=jwt` uses
    `oauth2ResourceServer().jwt(...)` with Boot's `JwtDecoder` and `WeftJwtAuthenticationConverter`.
 3. **`ApiKeyInterceptor`** (registered by `WeftWebConfig` for `/api/**` only when `weft.api-key` is non-blank;
@@ -750,10 +754,11 @@ normalises `requestedBy` (≤ 200, blank → null) and runs one `TransactionTemp
 - Attempts grouped by `step_run_id`; each `AttemptDetail` duration is `finishedAt ?: clock.instant()` minus
   `startedAt`.
 - Each `StepDetail` looks up the step label from the **snapshotted** definition at `step.stepIndex()`; LLM usage
-  view is present when `llm_model` or `llm_prompt_tokens` is non-null; approval steps expose `approvalsRequired`
-  and `approverRoles` from the snapshot and `approvalDecisions[]` from `approval_decisions` (subject, roles,
-  decision, comment, decidedAt), plus `approvedBy`/`decidedAt` for the final decision. The step's `attempts` list
-  may be empty for `SKIPPED`/unclaimed steps.
+  view is present when `llm_model` or `llm_prompt_tokens` is non-null; approval steps expose `approvalsRequired`,
+  `approverRoles`, `separationOfDuties` (from `ApprovalConfig.separationOfDutiesEnabled()`) and
+  `approvalTimeoutSeconds` (from `ApprovalConfig.timeoutOrDefault()`) from the snapshot, `approvalDecisions[]`
+  from `approval_decisions` (subject, roles, decision, comment, decidedAt), plus `approvedBy`/`decidedAt` for the
+  final decision. The step's `attempts` list may be empty for `SKIPPED`/unclaimed steps.
 - `RunDetail.durationMs` = `finishedAt ?: now` minus `startedAt` (null until started).
 - `EventDetail` is the raw event row (`seq`, `type`, `payload`, `createdAt`).
 
@@ -782,7 +787,9 @@ before the LLM token fields; a thrown extension fails the request (500 envelope)
 - **`WeftSecurityAutoConfiguration` (security)**: creates `SecurityFilterChain` from `HttpSecurity` with
   `csrf(disable)`, `sessionManagement(STATELESS)`, `exceptionHandling` (custom `AuthenticationEntryPoint` and
   `AccessDeniedHandler` writing the JSON `{error:{code:"UNAUTHORIZED"|"FORBIDDEN",message}, requestId, timestamp}`
-  envelope; Basic mode adds the `WWW-Authenticate` header), `authorizeHttpRequests` with the endpoint rules, and
+  envelope; `JsonAuthenticationEntryPoint` adds the `WWW-Authenticate` header in Basic mode unless the request
+  has `X-Requested-With: XMLHttpRequest`), `authorizeHttpRequests` with the endpoint rules (including public
+  `/weft`, `/weft/**` and ADMIN-only `POST /api/runs/*/retry`), and
   either `httpBasic()` or `oauth2ResourceServer(o -> o.jwt(c -> c.jwtAuthenticationConverter(...)))`.
   `WeftSecurityProperties` (`weft.security.*`) normalises the role names and mode; `weft.security.enabled=false`
   backs off both beans.
@@ -1072,14 +1079,43 @@ deadline check itself uses the database clock. `waitedMs` for the step duration 
 - **Emulated latency.** `DemoController` calls `Thread.sleep(20)` in both endpoints (on Tomcat's virtual threads
   in the demo because `spring.threads.virtual.enabled=true`), and `Thread.sleep(Math.min(delayMs, 15000))` when
   `delayMs > 0` on the CRM endpoint.
-- **Dashboard.** `static/app.js` is dependency-free and polls every 1.2 s: `/api/stats`, `/api/runs?limit=60`
-  (+ optional status filter), and `/api/runs/{selectedId}`; detail is re-rendered only when the serialised run
-  changes. It shows a sign-in overlay for the demo accounts (`localStorage["weft.auth"]` holds Basic
-  credentials), sends them with every request, and updates the header account + sign-out control. It reads
-  `steps[].type` generically, so `tool` steps render with the `.type-tool` badge; the workflow panel is built
-  from `GET /api/workflows/refund-triage`. Approval steps render a progress line ("x of y"), eligible roles, the
-  recorded votes (subject, roles, decision) and approve/reject buttons; the legacy `localStorage["weft.apiKey"]`
-  path is kept for API-key mode.
+- **Demo dashboard (`static/app.js`).** Dependency-free and polls every 1.2 s: `/api/stats`,
+  `/api/runs?limit=60` (+ optional status filter), and `/api/runs/{selectedId}`; detail is re-rendered only when
+  the serialised run changes. It shows a sign-in overlay for the demo accounts (`localStorage["weft.auth"]` holds
+  Basic credentials), sends them with every request (plus `X-Requested-With` so a wrong password gets a JSON 401
+  instead of a browser auth prompt), and updates the header account + sign-out control. It reads `steps[].type`
+  generically, so `tool` steps render with the `.type-tool` badge; the workflow panel is built from
+  `GET /api/workflows/refund-triage`. Approval steps render a progress line ("x of y"), eligible roles, recorded
+  votes and approve/reject buttons; the header links to the generic `/weft/` control room.
+- **Bundled control room (`META-INF/resources/weft/`).** The starter's static dashboard has three files:
+  `index.html` (structure, customize drawer, auth overlay), `weft-dashboard.css` (theme variables via
+  `body[data-accent]`, `body[data-density]`, layout selectors for `body[data-layout]`), and `weft-dashboard.js`
+  (vanilla JS IIFE). `WeftWebConfig.addViewControllers` redirects `/weft` and `/weft/` to `/weft/index.html`.
+  JS internals:
+  - **State:** `config` loaded/merged from `localStorage["weft.dashboard.config.v1"]` (title, accent, density,
+    refresh interval, showStats, panel visibility, ordered `{key,visible}` KPI list, runLimit, autoKey,
+    lastWorkflow), `inputs` from `localStorage["weft.dashboard.inputs.v1"]` (last JSON input per workflow), auth
+    from `localStorage`/`sessionStorage` `"weft.dashboard.auth.v1"` (`mode: basic|bearer|apikey`), plus stats,
+    workflows, runs, selected run detail and approval comment drafts.
+  - **API helper:** `api(path, options)` adds `Accept: application/json`, `X-Requested-With: XMLHttpRequest`,
+    auth header (`Authorization: Basic …`, `Authorization: Bearer …`, or `X-API-Key`) and JSON content type;
+    parses `error.code`/`error.message`; on `401` calls `handleUnauthorized()` (clears auth/data, opens the auth
+    dialog). `probe(auth)` calls `GET /api/stats` to test saved or submitted credentials.
+  - **KPI catalog:** `syncKpiCatalog()` walks `/api/stats` (including `runsByStatus.*` and any numeric/string
+    extension field), appends unseen keys to `config.kpis` and saves; `renderKpis()` renders visible cards with
+    tones, click-to-filter on run counts, and formats `llmCostMicros` as USD.
+  - **Polling:** `schedulePolling()` owns one `setInterval` from `config.refreshMs` (`0` = manual only);
+    `refreshAll()` runs stats/workflows/runs/detail concurrently with `Promise.allSettled`, updates
+    `lastUpdated` and the live-status text, and pauses when the tab is hidden (refreshing on visibility).
+  - **Actions:** submit (`POST /api/runs` + `Idempotency-Key`, records last input and regenerates the key if
+    auto), register workflow (`POST /api/workflows` with strict JSON error display), approve/reject
+    (`POST .../decision`, preserving comment drafts while deciding), retry (`POST /api/runs/{id}/retry`,
+    disabled/retrying state; 403 from a non-admin surfaces as an error toast), auth sign-in/out,
+    customize drawer (live-applies config and `applyConfig()` recomputes `data-layout` across all panel
+    combinations; reset restores `defaultConfig()`).
+  - **Rendering:** all HTML is built with `esc()` escaping; run detail re-renders only when the serialised detail
+    signature changes (polling) or after a local action. The workflow JSON editor tracks `workflowJsonDirty` so
+    polling never overwrites unsaved edits, and resets when the selected definition changes.
 - **Demo security.** `DemoSecurityConfiguration` supplies an in-memory `UserDetailsService` with four users
   (`requester` RUNNER, `reviewer` RUNNER+REVIEWER, `finance` FINANCE, `admin` ADMIN; password = username) and a
   `BCryptPasswordEncoder(4)` bean. Cost 4 is deliberate for the public local demo (HTTP Basic re-hashes every
@@ -1256,6 +1292,8 @@ SELECT pid, state, wait_event_type, wait_event, query FROM pg_stat_activity
 | Run stays `FAILED` after `POST .../retry` | URL gate rejected (401/403) or worker disabled on all instances | response code; `WEFT_WORKER_ENABLED`; check `step.retry_requested` event and `weft_steps_manual_retries_total` |
 | `500` on `GET /actuator/prometheus` with `Accept: application/json` | Prometheus endpoint negotiation quirk in this demo stack; scrape with default/plain headers | use `curl` (no JSON Accept) or Prometheus itself |
 | `404`/`401` changes after adding the security starter | Boot auto-config active and security chain enforcing rules | check `weft.security.enabled`; in legacy API-key mode exclude Boot security auto-configs too |
+| `/weft/` assets 404 or `/weft` not redirecting | request went to a static handler without the starter web config, or app defined its own `WebMvcConfigurer` replacing `WeftWebConfig` without keeping the redirects | check `GET /weft/index.html` directly; if only `/weft` fails, add a redirect or link `/weft/index.html`; custom `SecurityFilterChain` must also permit `/weft/**` |
+| Browser sign-in hangs or shows native Basic auth prompt | a fetch/XHR client called `/api/**` without `X-Requested-With: XMLHttpRequest`, so the server included `WWW-Authenticate` | add the header in custom frontends; curl/regular clients keep receiving the challenge |
 | `weft_steps_stale_completions_total` grows | worker lost its lease (long pause, DB blip) and returned after re-claim | logs `Lost lease` / `Discarding stale`; heartbeat interval vs lease duration |
 | Stale-worker counter incremented for final-attempt expiry | lease expired on last attempt; reaper failed run | `step.attempts` has `LEASE_EXPIRED`; error `Worker lease expired after N attempt(s)` |
 | Grafana panels show "No data" | counter metric not yet created (zero-event counters are absent until first increment) or app restarted and the 15 min window/data source is empty | Prometheus `/api/v1/query?query=weft_…`; re-run a scenario |

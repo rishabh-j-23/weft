@@ -8,19 +8,21 @@ Base URL in local development: `http://localhost:8088`. All request and response
 `weft-spring-boot-starter` brings in `weft-core`, Spring Web, Spring AOP, validation, Flyway (PostgreSQL dialect),
 PostgreSQL JDBC, and Micrometer. It does **not** bring actuator or a Prometheus registry; add those if you want
 `/actuator/prometheus` like the demo does. `weft-spring-security-starter` is an optional module that adds Spring
-Security (HTTP Basic or OAuth2 resource server) and a `PrincipalResolver`; it depends on the web starter.
+Security (HTTP Basic or OAuth2 resource server) and a `PrincipalResolver`; it depends on the web starter. The web
+starter also serves the generic customizable operations dashboard at `/weft/` (static assets, API-only; see
+[Bundled operations dashboard](#bundled-operations-dashboard-weft)).
 
 ```xml
 <dependency>
     <groupId>dev.weft</groupId>
     <artifactId>weft-spring-boot-starter</artifactId>
-    <version>1.1.0</version>
+    <version>1.2.0</version>
 </dependency>
 <!-- optional: HTTP API security + authenticated principals for approval roles -->
 <dependency>
     <groupId>dev.weft</groupId>
     <artifactId>weft-spring-security-starter</artifactId>
-    <version>1.1.0</version>
+    <version>1.2.0</version>
 </dependency>
 ```
 
@@ -219,8 +221,8 @@ off because their required beans are absent). `weft.worker.enabled=false` keeps 
 ## HTTP API
 
 The endpoints below exist when the starter's web auto-configuration is active (`weft.http.enabled=true`, default).
-Set it to `false` for a worker-only application. `/api/demo/**` and the dashboard belong to `weft-demo`, not the
-starter.
+Set it to `false` for a worker-only application. `/api/demo/**` and the demo dashboard at `/` belong to
+`weft-demo`, not the starter; the generic operations dashboard at `/weft/` is bundled in the starter.
 
 ### Conventions
 
@@ -288,6 +290,7 @@ Two alternatives are supported; pick one.
 |---|---|
 | `/`, `/index.html`, `/app.js`, `/styles.css`, `/favicon.ico`, `/error` | public (dashboard assets) |
 | `/actuator/health`, `/actuator/health/**`, `/actuator/info` | public |
+| `/weft`, `/weft/**` | public (bundled generic operations dashboard static assets; its API calls are authenticated normally) |
 | `/api/demo/**` | public — the demo's stand-in CRM/refunds services are called by Java tools without user context; put real upstream services behind their own service auth |
 | `POST /api/workflows` | `ROLE_ADMIN` (`weft.security.admin-role`) |
 | `POST /api/runs` | `ROLE_RUNNER` or `ROLE_ADMIN` (`weft.security.runner-role`) |
@@ -300,7 +303,10 @@ Modes (`weft.security.mode`):
 
 - `basic` (default, used by the demo): HTTP Basic against the application's `UserDetailsService` /
   `AuthenticationManager`. Unauthenticated/invalid requests get `401` + `WWW-Authenticate: Basic realm="weft"`;
-  URL role failures get `403`. Both use the JSON envelope with `requestId`.
+  URL role failures get `403`. Both use the JSON envelope with `requestId`. Requests carrying
+  `X-Requested-With: XMLHttpRequest` (the bundled dashboard's fetch calls) get the same JSON 401 **without**
+  `WWW-Authenticate`, so programmatic/browser fetch clients can show a sign-in form instead of hanging on the
+  browser's native Basic-auth dialog; normal requests and curl still receive the challenge header.
 - `jwt`: OAuth2 resource server. A `JwtDecoder` comes from Spring Boot's
   `spring.security.oauth2.resourceserver.jwt.issuer-uri` / `jwk-set-uri` configuration. `WeftJwtAuthenticationConverter`
   maps `roles`, `groups`, `role`, `scope`, and `scp` claims (space-separated strings or arrays) to `ROLE_*`
@@ -323,6 +329,36 @@ comparison). It is a single shared key, not a user system. If the security modul
 want this mode, set `weft.security.enabled=false` and exclude Boot's security auto-configuration in the app, and
 note that role-restricted/SoD approvals cannot be satisfied over this unsecured HTTP mode (`decidedBy` is recorded
 as an unverified subject with no roles).
+
+### Bundled operations dashboard (`/weft/`)
+
+The web starter serves a generic, customizable dashboard from `classpath:/META-INF/resources/weft/` at
+`/weft/` (`GET /weft` and `/weft/` redirect to `/weft/index.html`; assets: `/weft/weft-dashboard.css`,
+`/weft/weft-dashboard.js`). It is static HTML/CSS/JS with zero dependencies and talks only to this API, so it works
+in `weft-demo`, the expense-approval consumer, and any host app with the starter (including open, API-key, Basic, or
+JWT-secured APIs). There is no server-side dashboard state; disable the API with `weft.http.enabled=false` and the
+dashboard has nothing to talk to (and its `/weft` redirect is not registered).
+
+- **Coverage:** `/api/stats` KPI cards (including every numeric `StatsExtension` field, discovered dynamically);
+  workflow list + step chains; workflow JSON inspector/editor with `POST /api/workflows` register/update and a
+  template; generic run submission (`workflow`, JSON input, optional `Idempotency-Key`, `Idempotency-Replayed`
+  handling); run list with status filters, text search and limit; run inspector with input, step timeline, type /
+  status / attempt chips, outputs, errors, LLM usage, attempts, approval policy (`roles`, quorum,
+  `separationOfDuties`, timeout), votes, comment + approve/reject; `POST .../retry` for `FAILED` runs; audit log
+  and raw run JSON.
+- **Sign-in modes:** HTTP Basic (username/password), Bearer token (`Authorization: Bearer …`; JWT mode), or
+  legacy API key (`X-API-Key`). On load it probes `GET /api/stats`; open APIs connect automatically, protected APIs
+  show the sign-in dialog. Saved credentials/tokens go to `localStorage` when **Remember in this browser** is
+  checked, otherwise `sessionStorage`; sign out clears both.
+- **Customization:** all in the Customize drawer and persisted in `localStorage["weft.dashboard.config.v1"]` per
+  browser: dashboard title, accent theme (`emerald`/`blue`/`violet`/`amber`), density (`comfortable`/`compact`),
+  auto-refresh interval (`0`, `1s`, `2s`, `5s`, `10s`, `30s`), show/hide KPI strip, show/hide each panel (Submit a
+  run, Workflows, Runs, Run inspector — the grid reflows and shows a hint if all are hidden), and show/hide/reorder
+  every KPI card (up/down). Reset to defaults restores the initial layout. Last input JSON per workflow is kept in
+  `localStorage["weft.dashboard.inputs.v1"]`.
+- **Role behavior:** the UI does not hide actions by role (JWT/Basic roles are not assumed to be known client
+  side); `retry` and workflow registration call the API and show its `403 FORBIDDEN` error if the principal lacks
+  ADMIN. The demo dashboard at `/` links to `/weft/` via **Ops console**.
 
 ### Workflows
 
@@ -510,7 +546,7 @@ Returns `RunDetail`:
 | `input` | submitted input |
 | `error` | terminal error message (null unless failed) |
 | `createdAt`, `startedAt`, `finishedAt`, `durationMs` | timestamps; `durationMs` is `finishedAt − createdAt` once terminal, otherwise live |
-| `steps[]` | one entry per materialized step, ordered by `index`: `id`, `key`, `name`, `index`, `type` (`llm`/`http`/`approval`/`tool`), `status`, `attempt`, `maxAttempts`, `scheduledAt`, `startedAt`, `finishedAt`, `durationMs`, `output`, `error`, `approvalPrompt`, `approvalExpiresAt`, `approvedBy`, `decidedAt`, `approvalsRequired` (approval steps), `approverRoles` (approval steps), `approvalDecisions[]` (`subject`, `roles`, `decision`, `comment`, `decidedAt`), `llm` (`model`, `promptTokens`, `completionTokens`, `costMicros`), `attempts[]` |
+| `steps[]` | one entry per materialized step, ordered by `index`: `id`, `key`, `name`, `index`, `type` (`llm`/`http`/`approval`/`tool`), `status`, `attempt`, `maxAttempts`, `scheduledAt`, `startedAt`, `finishedAt`, `durationMs`, `output`, `error`, `approvalPrompt`, `approvalExpiresAt`, `approvedBy`, `decidedAt`, `approvalsRequired` (approval steps), `approverRoles` (approval steps), `separationOfDuties` (boolean, approval steps; from the run snapshot), `approvalTimeoutSeconds` (approval steps; from the run snapshot), `approvalDecisions[]` (`subject`, `roles`, `decision`, `comment`, `decidedAt`), `llm` (`model`, `promptTokens`, `completionTokens`, `costMicros`), `attempts[]` |
 | `steps[].attempts[]` | `attempt`, `status` (`RUNNING`, `WAITING`, `SUCCEEDED`, `FAILED`, `LEASE_EXPIRED`, `APPROVED`, `REJECTED`, `EXPIRED`), `error`, `startedAt`, `finishedAt`, `durationMs` |
 | `events[]` | append-only audit trail, ordered by `seq`: `seq`, `type`, `payload`, `createdAt` |
 
@@ -693,7 +729,8 @@ The demo's `RefundTools.issueRefund` (`@AgentTool(name = "issue_refund")`) reads
 
 | Path | Purpose |
 |---|---|
-| `GET /` | Vanilla-JS dashboard (launch scenarios, watch runs, approve/reject, inspect steps/attempts/events) |
+| `GET /` | Demo dashboard (launch scenarios, watch runs, approve/reject, inspect steps/attempts/events; links to `/weft/`) |
+| `GET /weft/` | Bundled generic customizable operations dashboard (from `weft-spring-boot-starter`, also in the demo and consumer apps) |
 | `GET /actuator/health` (+ `/liveness`, `/readiness`) | Health probes; public; details hidden (`show-details: never`) |
 | `GET /actuator/prometheus` | Prometheus scrape endpoint — requires role `ADMIN` under the demo's Spring Security setup (`ops/prometheus.yml` sends the admin Basic credentials); return `500` if requested with `Accept: application/json`, use plain `curl`/Prometheus scraping |
 | `GET /actuator/metrics`, `/actuator/metrics/{name}` | Micrometer metric inspection — `ADMIN` only |

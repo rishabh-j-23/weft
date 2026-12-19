@@ -43,9 +43,10 @@ import org.springframework.security.web.access.AccessDeniedHandler;
  *
  * <p>Endpoint policy (all stateless, CSRF disabled, JSON 401/403 envelopes):
  * <ul>
- *   <li>public: dashboard static files ({@code /}, {@code /app.js}, ...), health/info
- *       actuator endpoints, {@code /api/demo/**} (demo stand-in systems called by tools),
- *       and {@code /error};</li>
+ *   <li>public: dashboard static files ({@code /}, {@code /app.js}, ...), the bundled
+ *       operations dashboard ({@code /weft}, {@code /weft/**}), health/info actuator
+ *       endpoints, {@code /api/demo/**} (demo stand-in systems called by tools), and
+ *       {@code /error};</li>
  *   <li>{@code POST /api/workflows}: {@code adminRole} (default ADMIN);</li>
  *   <li>{@code POST /api/runs}: {@code runnerRole} (default RUNNER) or ADMIN;</li>
  *   <li>{@code POST /api/runs/*&#47;retry}: {@code adminRole} (default ADMIN), like workflow
@@ -86,6 +87,8 @@ public class WeftSecurityAutoConfiguration {
                 .exceptionHandling(ex -> ex.authenticationEntryPoint(entryPoint).accessDeniedHandler(deniedHandler))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/", "/index.html", "/app.js", "/styles.css", "/favicon.ico", "/error").permitAll()
+                        // Bundled generic operations dashboard (static assets only; its API calls are authenticated).
+                        .requestMatchers("/weft", "/weft/**").permitAll()
                         .requestMatchers("/actuator/health", "/actuator/health/**", "/actuator/info").permitAll()
                         // Demo stand-in CRM/refunds endpoints are called by Java tools without user context.
                         .requestMatchers("/api/demo/**").permitAll()
@@ -145,11 +148,19 @@ public class WeftSecurityAutoConfiguration {
         @Override
         public void commence(HttpServletRequest request, HttpServletResponse response,
                              AuthenticationException authException) throws IOException {
-            if (basicChallenge) {
+            // Browser fetch/XHR calls identify themselves so a failed login returns a normal
+            // JSON 401 instead of popping the browser's native Basic-auth dialog (which would
+            // hang programmatic clients waiting for the challenge prompt).
+            if (basicChallenge && !isAjax(request)) {
                 response.setHeader("WWW-Authenticate", "Basic realm=\"weft\"");
             }
             writer.write(response, HttpServletResponse.SC_UNAUTHORIZED, "UNAUTHORIZED",
                     "Authentication is required for this request");
+        }
+
+        private static boolean isAjax(HttpServletRequest request) {
+            String requestedWith = request.getHeader("X-Requested-With");
+            return requestedWith != null && "XMLHttpRequest".equalsIgnoreCase(requestedWith.trim());
         }
     }
 
