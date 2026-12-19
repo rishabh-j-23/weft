@@ -19,6 +19,14 @@ public final class RunViews {
                                 Long durationMs) {
     }
 
+    /**
+     * One recorded vote on an approval step (including partial approvals while a quorum is
+     * still pending). {@code roles} are the principal's normalised roles at decision time.
+     */
+    public record ApprovalDecisionView(String subject, List<String> roles, String decision, String comment,
+                                       Instant decidedAt) {
+    }
+
     public record StepDetail(
             UUID id,
             String key,
@@ -38,7 +46,10 @@ public final class RunViews {
             Instant approvalExpiresAt,
             String approvedBy,
             Instant decidedAt,
+            Integer approvalsRequired,
+            List<String> approverRoles,
             LlmUsageView llm,
+            List<ApprovalDecisionView> approvalDecisions,
             List<AttemptDetail> attempts) {
     }
 
@@ -50,6 +61,7 @@ public final class RunViews {
             String workflow,
             int workflowVersion,
             RunStatus status,
+            String createdBy,
             Map<String, Object> input,
             String error,
             Instant createdAt,

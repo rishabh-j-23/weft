@@ -18,6 +18,10 @@
  *   node loadtest/loadtest.mjs --label baseline --runs 200 --concurrency 24
  *   node loadtest/loadtest.mjs --label fault --runs 100 --concurrency 16 --faultRate 1
  *   node loadtest/loadtest.mjs --label approval --runs 50 --concurrency 16 --scenario approval --reviewDelayMs 250
+ *
+ * The demo API uses HTTP Basic (weft-spring-security-starter). Defaults match the demo
+ * accounts; override with --user/--password (submit + read) and --approver1/--approver2
+ * (user:password for the quorum's two distinct approvers in the approval scenario).
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -41,6 +45,18 @@ const config = {
 };
 const WORKFLOW = "refund-triage";
 const RUN_TIMEOUT_MS = config.timeoutMs;
+const defaultCredential = parseCredential(`${args.user || process.env.WEFT_USER || "requester"}:${args.password || process.env.WEFT_PASSWORD || args.user || "requester"}`);
+const approver1 = parseCredential(args.approver1 || process.env.WEFT_APPROVER1 || "reviewer:reviewer");
+const approver2 = parseCredential(args.approver2 || process.env.WEFT_APPROVER2 || "finance:finance");
+
+function parseCredential(text) {
+  const value = String(text);
+  const index = value.indexOf(":");
+  if (index <= 0) throw new Error("credentials must be given as user:password");
+  const user = value.slice(0, index);
+  const password = value.slice(index + 1);
+  return { user, basic: Buffer.from(value, "utf8").toString("base64") };
+}
 
 function parseArgs(argv) {
   const out = {};
@@ -71,10 +87,11 @@ function numArg(value, fallback) {
 
 const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 
-async function request(method, path, body, headers = {}) {
+async function request(method, path, body, headers = {}, credential = defaultCredential) {
   const started = performance.now();
   const finalHeaders = { Accept: "application/json", ...headers };
   if (body !== undefined) finalHeaders["Content-Type"] = "application/json";
+  if (credential && !finalHeaders.Authorization) finalHeaders.Authorization = "Basic " + credential.basic;
   if (config.apiKey && method !== "GET") finalHeaders["X-API-Key"] = config.apiKey;
   const response = await fetch(config.url + path, {
     method,
@@ -183,11 +200,16 @@ async function driveOne(index) {
         const step = (run.steps || []).find((s) => s.type === "approval" && s.status === "WAITING_APPROVAL");
         if (step) {
           if (config.reviewDelayMs > 0) await sleep(config.reviewDelayMs);
+          // The demo's approval policy requires two distinct eligible approvers
+          // (REVIEWER/FINANCE); both votes are recorded, the second resumes the run.
           await request("POST", `/api/runs/${runId}/steps/${step.id}/decision`, {
             decision: "approve",
-            decidedBy: "loadtest-reviewer",
-            comment: "Approved by load generator"
-          });
+            comment: "Approved by reviewer (load test)"
+          }, {}, approver1);
+          await request("POST", `/api/runs/${runId}/steps/${step.id}/decision`, {
+            decision: "approve",
+            comment: "Approved by finance (load test)"
+          }, {}, approver2);
           result.approvalWaitMs = performance.now() - sawWaitingAt;
           approved = true;
         }
@@ -251,7 +273,7 @@ async function main() {
   const before = await statsSnapshot();
 
   console.log(`weft load test — label=${config.label} scenario=${config.scenario} runs=${config.runs} concurrency=${config.concurrency} faultRate=${config.faultRate} reviewDelayMs=${config.reviewDelayMs}`);
-  console.log(`target=${config.url} workflow=${WORKFLOW} (started ${new Date().toISOString()})`);
+  console.log(`target=${config.url} workflow=${WORKFLOW} user=${defaultCredential.user} approvers=${approver1.user}+${approver2.user} (started ${new Date().toISOString()})`);
 
   const results = new Array(config.runs);
   let nextIndex = 0;

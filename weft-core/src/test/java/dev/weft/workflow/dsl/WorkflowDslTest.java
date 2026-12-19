@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.weft.common.JsonCodec;
 import dev.weft.engine.Expressions;
 import dev.weft.tool.ToolRegistry;
+import dev.weft.workflow.ApprovalConfig;
 import dev.weft.workflow.StepDefinition;
 import dev.weft.workflow.StepType;
 import dev.weft.workflow.WorkflowDefinition;
@@ -59,6 +60,32 @@ class WorkflowDslTest {
         WorkflowDefinition decoded = json.readDefinitionStrict(encoded);
         assertThat(decoded).isEqualTo(definition);
         assertThat(encoded).contains("\"type\":\"tool\"").contains("\"name\":\"lookup_order\"");
+    }
+
+    @Test
+    void approvalPolicyCanBeConfiguredOnTheDslAndRoundTrips() {
+        Workflow workflow = Workflow.named("approval-flow")
+                .step("gate", s -> s.approval("Approve refund?")
+                        .approvers("reviewer", "finance")
+                        .requiredApprovals(2)
+                        .separationOfDuties(true))
+                .step("legacy_gate", s -> s.approval("Approve as before?", 60))
+                .build();
+
+        ApprovalConfig policy = workflow.definition().steps().get(0).approval();
+        assertThat(policy.approverRolesOrEmpty()).containsExactly("reviewer", "finance");
+        assertThat(policy.effectiveRequiredApprovals()).isEqualTo(2);
+        assertThat(policy.separationOfDutiesEnabled()).isTrue();
+
+        ApprovalConfig legacy = workflow.definition().steps().get(1).approval();
+        assertThat(legacy.approverRolesOrEmpty()).isEmpty();
+        assertThat(legacy.effectiveRequiredApprovals()).isEqualTo(1);
+        assertThat(legacy.separationOfDutiesEnabled()).isFalse();
+
+        WorkflowDefinition decoded = json.readDefinitionStrict(json.write(workflow.definition()));
+        assertThat(decoded).isEqualTo(workflow.definition());
+        assertThatCode(() -> new WorkflowValidator(new Expressions(json)).validate(decoded))
+                .doesNotThrowAnyException();
     }
 
     @Test

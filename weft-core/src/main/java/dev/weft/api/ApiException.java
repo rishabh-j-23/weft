@@ -28,6 +28,10 @@ public class ApiException extends RuntimeException {
         return new ApiException(400, code, message);
     }
 
+    public static ApiException forbidden(String code, String message) {
+        return new ApiException(403, code, message);
+    }
+
     public static ApiException notFound(String code, String message) {
         return new ApiException(404, code, message);
     }

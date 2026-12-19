@@ -68,6 +68,14 @@ public class WeftMetrics {
         Counter.builder("weft.approvals.requested").register(registry).increment();
     }
 
+    /**
+     * Every individual approve/reject vote on an approval step, including partial approvals
+     * recorded while a quorum is still being collected.
+     */
+    public void approvalVote(String decision) {
+        Counter.builder("weft.approvals.votes").tag("decision", decision).register(registry).increment();
+    }
+
     public void approvalDecided(String decision, long waitMs) {
         Counter.builder("weft.approvals.decisions").tag("decision", decision).register(registry).increment();
         Timer.builder("weft.approval.wait")

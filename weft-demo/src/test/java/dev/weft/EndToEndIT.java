@@ -52,13 +52,36 @@ class EndToEndIT extends AbstractEndToEndIT {
         return input;
     }
 
+    private static final String REQUESTER = "requester";
+    private static final String REVIEWER = "reviewer";
+    private static final String FINANCE = "finance";
+    private static final String ADMIN = "admin";
+
     private static HttpHeaders jsonHeaders(String idempotencyKey) {
+        return jsonHeadersFor(REQUESTER, idempotencyKey);
+    }
+
+    private static HttpHeaders jsonHeadersFor(String user, String idempotencyKey) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.setBasicAuth(user, user);
         if (idempotencyKey != null) {
             headers.set("Idempotency-Key", idempotencyKey);
         }
         return headers;
+    }
+
+    private ResponseEntity<JsonNode> getAs(String path, String user) {
+        return rest.exchange(path, HttpMethod.GET, new HttpEntity<>(jsonHeadersFor(user, null)), JsonNode.class);
+    }
+
+    private ResponseEntity<JsonNode> decideAs(String runId, String stepId, String user, String decision, String comment) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("decision", decision);
+        body.put("decidedBy", "ignored-when-authenticated");
+        body.put("comment", comment);
+        return rest.exchange("/api/runs/" + runId + "/steps/" + stepId + "/decision", HttpMethod.POST,
+                new HttpEntity<>(body, jsonHeadersFor(user, null)), JsonNode.class);
     }
 
     private ResponseEntity<JsonNode> postRun(Map<String, Object> input, String idempotencyKey) {
@@ -76,7 +99,7 @@ class EndToEndIT extends AbstractEndToEndIT {
     }
 
     private JsonNode fetch(String runId) {
-        ResponseEntity<JsonNode> response = rest.getForEntity("/api/runs/" + runId, JsonNode.class);
+        ResponseEntity<JsonNode> response = getAs("/api/runs/" + runId, REQUESTER);
         assertThat(response.getStatusCode().is2xxSuccessful()).isTrue();
         return response.getBody();
     }
@@ -93,15 +116,6 @@ class EndToEndIT extends AbstractEndToEndIT {
         }
         fail("Run " + runId + " did not reach " + expected + " within " + timeout + "; last state: " + last);
         return null;
-    }
-
-    private ResponseEntity<JsonNode> decide(String runId, String stepId, String decision, String by, String comment) {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("decision", decision);
-        body.put("decidedBy", by);
-        body.put("comment", comment);
-        return rest.exchange("/api/runs/" + runId + "/steps/" + stepId + "/decision", HttpMethod.POST,
-                new HttpEntity<>(body, jsonHeaders(null)), JsonNode.class);
     }
 
     private static JsonNode step(JsonNode run, String key) {
@@ -220,25 +234,57 @@ class EndToEndIT extends AbstractEndToEndIT {
         assertThat(refundRows(runId)).isZero();
 
         String approvalStepId = approval.path("id").asText();
-        ResponseEntity<JsonNode> decision = decide(runId, approvalStepId, "approve", "e2e-reviewer",
+        assertThat(approval.path("approvalDecisions")).isEmpty();
+
+        // The requester lacks an approver role and is refused (the principal comes from Basic auth).
+        ResponseEntity<JsonNode> forbidden = decideAs(runId, approvalStepId, REQUESTER, "approve", "Self-approval attempt");
+        assertThat(forbidden.getStatusCode().value()).isEqualTo(403);
+        assertThat(forbidden.getBody().path("error").path("code").asText()).isEqualTo("ROLE_REQUIRED");
+        assertThat(refundRows(runId)).isZero();
+
+        // First approver (REVIEWER): vote recorded, run stays parked for the second approver.
+        ResponseEntity<JsonNode> first = decideAs(runId, approvalStepId, REVIEWER, "approve",
                 "Order verified, approving refund");
-        assertThat(decision.getStatusCode().value()).isEqualTo(200);
-        assertThat(decision.getBody().path("status").asText()).isEqualTo("RUNNING");
+        assertThat(first.getStatusCode().value()).isEqualTo(200);
+        assertThat(first.getBody().path("status").asText()).isEqualTo("WAITING_APPROVAL");
+        JsonNode afterFirst = step(first.getBody(), "approval");
+        assertThat(afterFirst.path("status").asText()).isEqualTo("WAITING_APPROVAL");
+        assertThat(afterFirst.path("approvedBy").asText()).isEmpty();
+        assertThat(afterFirst.path("approvalDecisions")).hasSize(1);
+        assertThat(afterFirst.path("approvalDecisions").get(0).path("subject").asText()).isEqualTo(REVIEWER);
+        assertThat(afterFirst.path("attempts").get(0).path("status").asText()).isEqualTo("WAITING");
+        assertThat(eventTypes(first.getBody())).contains("approval.vote_recorded").doesNotContain("approval.approved");
+        assertThat(refundRows(runId)).isZero();
+
+        // Second distinct approver (FINANCE): quorum of 2 satisfied, run resumes.
+        ResponseEntity<JsonNode> second = decideAs(runId, approvalStepId, FINANCE, "approve",
+                "Budget checked, approving refund");
+        assertThat(second.getStatusCode().value()).isEqualTo(200);
+        assertThat(second.getBody().path("status").asText()).isEqualTo("RUNNING");
 
         JsonNode done = awaitStatus(runId, "SUCCEEDED", Duration.ofSeconds(15));
-        assertThat(step(done, "approval").path("approvedBy").asText()).isEqualTo("e2e-reviewer");
-        assertThat(step(done, "approval").path("output").path("approved").asBoolean()).isTrue();
-        assertThat(step(done, "approval").path("attempts").get(0).path("status").asText()).isEqualTo("APPROVED");
+        assertThat(done.path("createdBy").asText()).isEqualTo(REQUESTER);
+        JsonNode approvalDone = step(done, "approval");
+        assertThat(approvalDone.path("approvedBy").asText()).isEqualTo(FINANCE);
+        assertThat(approvalDone.path("output").path("approved").asBoolean()).isTrue();
+        assertThat(approvalDone.path("output").path("decidedBy").asText()).isEqualTo(FINANCE);
+        assertThat(approvalDone.path("output").path("requiredApprovals").asInt()).isEqualTo(2);
+        assertThat(approvalDone.path("output").path("approvers")).hasSize(2);
+        assertThat(approvalDone.path("output").path("approvers").get(0).asText()).isEqualTo(REVIEWER);
+        assertThat(approvalDone.path("output").path("approvers").get(1).asText()).isEqualTo(FINANCE);
+        assertThat(texts(approvalDone.path("approvalDecisions"), "subject")).containsExactly(REVIEWER, FINANCE);
+        assertThat(approvalDone.path("attempts").get(0).path("status").asText()).isEqualTo("APPROVED");
 
         String refundId = step(done, "issue_refund").path("output").path("refundId").asText();
         assertThat(refundId).startsWith("RF-");
         assertThat(step(done, "issue_refund").path("output").path("replayed").asBoolean()).isFalse();
         assertThat(step(done, "reply").path("output").asText()).contains("Aarav Sharma").contains(refundId);
-        assertThat(eventTypes(done)).contains("step.retry_scheduled", "approval.requested", "approval.approved", "run.succeeded");
+        assertThat(eventTypes(done)).contains("step.retry_scheduled", "approval.requested", "approval.vote_recorded",
+                "approval.approved", "run.succeeded");
         assertThat(refundRows(runId)).isEqualTo(1);
 
-        // Deciding again is rejected; the expired/parked state cannot be resumed twice.
-        ResponseEntity<JsonNode> duplicate = decide(runId, approvalStepId, "approve", "e2e-reviewer", null);
+        // The quorum is complete: any further decision is rejected.
+        ResponseEntity<JsonNode> duplicate = decideAs(runId, approvalStepId, FINANCE, "approve", null);
         assertThat(duplicate.getStatusCode().value()).isEqualTo(409);
         assertThat(duplicate.getBody().path("error").path("code").asText()).isEqualTo("APPROVAL_NOT_PENDING");
         assertThat(refundRows(runId)).isEqualTo(1);
@@ -256,14 +302,14 @@ class EndToEndIT extends AbstractEndToEndIT {
         assertThat(approval.path("approvalPrompt").asText()).contains("Escalation language requires a human reviewer");
 
         String approvalStepId = approval.path("id").asText();
-        ResponseEntity<JsonNode> decision = decide(runId, approvalStepId, "reject", "e2e-reviewer",
+        ResponseEntity<JsonNode> decision = decideAs(runId, approvalStepId, REVIEWER, "reject",
                 "Escalated request; handled by support lead");
         assertThat(decision.getStatusCode().value()).isEqualTo(200);
 
         JsonNode failed = decision.getBody();
         assertThat(failed.path("status").asText()).isEqualTo("FAILED");
         assertThat(failed.path("error").asText())
-                .contains("Approval rejected by e2e-reviewer")
+                .contains("Approval rejected by reviewer")
                 .contains("Escalated request; handled by support lead");
         assertThat(keys(failed)).containsExactly("triage", "lookup_order", "approval");
         assertThat(step(failed, "approval").path("status").asText()).isEqualTo("FAILED");
@@ -360,11 +406,11 @@ class EndToEndIT extends AbstractEndToEndIT {
         assertThat(validation.getStatusCode().value()).isEqualTo(400);
         assertThat(validation.getBody().path("error").path("code").asText()).isEqualTo("VALIDATION_FAILED");
 
-        ResponseEntity<JsonNode> missingRun = rest.getForEntity("/api/runs/" + UUID.randomUUID(), JsonNode.class);
+        ResponseEntity<JsonNode> missingRun = getAs("/api/runs/" + UUID.randomUUID(), REQUESTER);
         assertThat(missingRun.getStatusCode().value()).isEqualTo(404);
         assertThat(missingRun.getBody().path("error").path("code").asText()).isEqualTo("RUN_NOT_FOUND");
 
-        ResponseEntity<JsonNode> malformed = rest.getForEntity("/api/runs/not-a-uuid", JsonNode.class);
+        ResponseEntity<JsonNode> malformed = getAs("/api/runs/not-a-uuid", REQUESTER);
         assertThat(malformed.getStatusCode().value()).isEqualTo(400);
         assertThat(malformed.getBody().path("error").path("code").asText()).isEqualTo("MALFORMED_REQUEST");
 
@@ -372,7 +418,7 @@ class EndToEndIT extends AbstractEndToEndIT {
                 "name", "bad-flow", "description", "typo in a field", "steps",
                 List.of(Map.of("key", "a", "type", "http", "htp", Map.of("url", "http://example.com"))));
         ResponseEntity<JsonNode> invalid = rest.exchange("/api/workflows", HttpMethod.POST,
-                new HttpEntity<>(badWorkflow, json), JsonNode.class);
+                new HttpEntity<>(badWorkflow, jsonHeadersFor(ADMIN, null)), JsonNode.class);
         assertThat(invalid.getStatusCode().value()).isEqualTo(400);
         assertThat(invalid.getBody().path("error").path("code").asText()).isEqualTo("INVALID_WORKFLOW");
         assertThat(invalid.getBody().path("error").path("message").asText()).contains("htp");
@@ -382,7 +428,7 @@ class EndToEndIT extends AbstractEndToEndIT {
                 "name", "ghost-flow", "description", "references a tool that does not exist", "steps",
                 List.of(Map.of("key", "call", "type", "tool", "tool", Map.of("name", "ghost_handler"))));
         ResponseEntity<JsonNode> unknownToolResponse = rest.exchange("/api/workflows", HttpMethod.POST,
-                new HttpEntity<>(unknownTool, json), JsonNode.class);
+                new HttpEntity<>(unknownTool, jsonHeadersFor(ADMIN, null)), JsonNode.class);
         assertThat(unknownToolResponse.getStatusCode().value()).isEqualTo(400);
         assertThat(unknownToolResponse.getBody().path("error").path("code").asText()).isEqualTo("INVALID_WORKFLOW");
         assertThat(unknownToolResponse.getBody().path("error").path("message").asText())
@@ -395,7 +441,10 @@ class EndToEndIT extends AbstractEndToEndIT {
         String runId = start(input("ORD-2087", "Meera Iyer", 199, "Please refund the course fee.", "none"), "e2e-obs-1");
         awaitStatus(runId, "SUCCEEDED", Duration.ofSeconds(15));
 
-        ResponseEntity<String> metrics = rest.getForEntity("/actuator/prometheus", String.class);
+        // The demo API is behind Spring Security: run/metadata reads need a principal,
+        // actuator metrics need ADMIN, health and static assets are public.
+        ResponseEntity<String> metrics = rest.exchange("/actuator/prometheus", HttpMethod.GET,
+                new HttpEntity<>(jsonHeadersFor(ADMIN, null)), String.class);
         assertThat(metrics.getStatusCode().value()).isEqualTo(200);
         assertThat(metrics.getBody())
                 .contains("weft_runs_submitted_total{")
@@ -421,25 +470,30 @@ class EndToEndIT extends AbstractEndToEndIT {
         assertThat(index.getStatusCode().value()).isEqualTo(200);
         assertThat(index.getBody()).contains("weft").contains("/app.js").contains("Launch a run");
 
-        ResponseEntity<JsonNode> stats = rest.getForEntity("/api/stats", JsonNode.class);
+        ResponseEntity<JsonNode> stats = getAs("/api/stats", REQUESTER);
         assertThat(stats.getStatusCode().value()).isEqualTo(200);
         assertThat(stats.getBody().path("runsTotal").asLong()).isEqualTo(1);
         assertThat(stats.getBody().path("runsByStatus").path("SUCCEEDED").asLong()).isEqualTo(1);
         assertThat(stats.getBody().path("refundsInLedger").asLong()).isEqualTo(1);
         assertThat(stats.getBody().path("llmPromptTokens").asLong()).isPositive();
 
-        ResponseEntity<JsonNode> list = rest.getForEntity("/api/runs?status=SUCCEEDED&limit=10", JsonNode.class);
+        ResponseEntity<JsonNode> list = getAs("/api/runs?status=SUCCEEDED&limit=10", REQUESTER);
         assertThat(list.getStatusCode().value()).isEqualTo(200);
         assertThat(list.getBody()).hasSize(1);
         assertThat(list.getBody().get(0).path("id").asText()).isEqualTo(runId);
         assertThat(list.getBody().get(0).path("currentStepKey").asText()).isEqualTo("reply");
 
         // Both workflows are Java DSL beans registered by the starter's WorkflowRegistrar.
-        ResponseEntity<JsonNode> workflows = rest.getForEntity("/api/workflows", JsonNode.class);
+        ResponseEntity<JsonNode> workflows = getAs("/api/workflows", REQUESTER);
         assertThat(workflows.getStatusCode().value()).isEqualTo(200);
         assertThat(texts(workflows.getBody(), "name")).contains("refund-triage", "crash-probe");
-        JsonNode refundTriage = rest.getForEntity("/api/workflows/refund-triage", JsonNode.class).getBody();
+        JsonNode refundTriage = getAs("/api/workflows/refund-triage", REQUESTER).getBody();
         assertThat(texts(refundTriage.path("steps"), "type"))
                 .containsExactly("llm", "tool", "approval", "tool", "llm");
+        JsonNode policy = refundTriage.path("steps").get(2).path("approval");
+        assertThat(policy.path("approverRoles")).hasSize(2);
+        assertThat(policy.path("approverRoles").get(0).asText()).isEqualTo("REVIEWER");
+        assertThat(policy.path("requiredApprovals").asInt()).isEqualTo(2);
+        assertThat(policy.path("separationOfDuties").asBoolean()).isTrue();
     }
 }

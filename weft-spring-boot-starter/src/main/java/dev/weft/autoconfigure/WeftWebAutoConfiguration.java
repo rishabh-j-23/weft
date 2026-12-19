@@ -5,6 +5,7 @@ import dev.weft.config.WeftProperties;
 import dev.weft.run.ApprovalService;
 import dev.weft.run.RunService;
 import dev.weft.web.ApiExceptionHandler;
+import dev.weft.web.PrincipalResolver;
 import dev.weft.web.RequestIdFilter;
 import dev.weft.web.RunController;
 import dev.weft.web.StatsController;
@@ -39,9 +40,16 @@ import org.springframework.web.servlet.DispatcherServlet;
 public class WeftWebAutoConfiguration {
 
     @Bean
+    @ConditionalOnMissingBean(PrincipalResolver.class)
+    public PrincipalResolver weftPrincipalResolver() {
+        // No authentication configured: controllers fall back to legacy request fields.
+        return request -> null;
+    }
+
+    @Bean
     @ConditionalOnMissingBean(RunController.class)
-    public RunController weftRunController(RunService runs, ApprovalService approvals) {
-        return new RunController(runs, approvals);
+    public RunController weftRunController(RunService runs, ApprovalService approvals, PrincipalResolver principals) {
+        return new RunController(runs, approvals, principals);
     }
 
     @Bean

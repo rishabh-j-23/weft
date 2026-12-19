@@ -19,6 +19,7 @@ public class WorkflowValidator {
     private static final Pattern NAME = Pattern.compile("[a-z0-9][a-z0-9-]{1,63}");
     private static final Pattern KEY = Pattern.compile("[a-zA-Z][a-zA-Z0-9_]{0,39}");
     private static final Pattern HEADER = Pattern.compile("[A-Za-z0-9-]{1,64}");
+    private static final Pattern APPROVAL_ROLE = Pattern.compile("[A-Za-z][A-Za-z0-9_-]{0,47}");
     private static final Pattern TOOL_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9_.-]{0,63}");
     private static final Set<String> METHODS = Set.of("GET", "POST", "PUT", "PATCH", "DELETE");
 
@@ -184,8 +185,26 @@ public class WorkflowValidator {
         if (timeout < 1 || timeout > 2_592_000) {
             fail(where + ".approval.timeoutSeconds must be between 1 and 2592000");
         }
-        if (approval != null) {
-            validateTemplate(approval.description(), where + ".approval.description");
+        if (approval == null) {
+            return;
+        }
+        validateTemplate(approval.description(), where + ".approval.description");
+        var roles = approval.approverRolesOrEmpty();
+        if (roles.size() > 10) {
+            fail(where + ".approval.approverRoles can list at most 10 roles");
+        }
+        Set<String> seenRoles = new HashSet<>();
+        for (String role : roles) {
+            if (role == null || !APPROVAL_ROLE.matcher(role.trim()).matches()) {
+                fail(where + ".approval.approverRoles contains an invalid role name: " + role);
+            }
+            if (!seenRoles.add(role.trim().toUpperCase(java.util.Locale.ROOT))) {
+                fail(where + ".approval.approverRoles lists role '" + role.trim() + "' more than once");
+            }
+        }
+        int required = approval.effectiveRequiredApprovals();
+        if (required < 1 || required > 10) {
+            fail(where + ".approval.requiredApprovals must be between 1 and 10");
         }
     }
 

@@ -12,6 +12,20 @@
         "ORD-4004": "The keyboard switches are not what I ordered. I am requesting a refund."
     };
 
+    function toBasic(user, pass) {
+        return btoa(unescape(encodeURIComponent(user + ":" + pass)));
+    }
+
+    function loadAuth() {
+        try {
+            const saved = JSON.parse(localStorage.getItem("weft.auth") || "null");
+            if (saved && saved.username && saved.password) {
+                return { username: saved.username, password: saved.password, basic: toBasic(saved.username, saved.password) };
+            }
+        } catch (e) { /* ignore corrupt local storage */ }
+        return null;
+    }
+
     const state = {
         orders: [],
         scenario: null,
@@ -24,7 +38,7 @@
         drafts: {},
         launching: false,
         deciding: false,
-        apiKey: localStorage.getItem("weft.apiKey") || ""
+        auth: loadAuth()
     };
 
     const $ = (id) => document.getElementById(id);
@@ -104,9 +118,7 @@
         const opts = Object.assign({ headers: {} }, options || {});
         opts.headers = Object.assign({ Accept: "application/json" }, opts.headers);
         if (opts.body) opts.headers["Content-Type"] = "application/json";
-        if (state.apiKey && opts.method && opts.method !== "GET") {
-            opts.headers["X-API-Key"] = state.apiKey;
-        }
+        if (state.auth) opts.headers.Authorization = "Basic " + state.auth.basic;
         const response = await fetch(path, opts);
         let body = null;
         const text = await response.text();
@@ -115,7 +127,7 @@
         }
         if (!response.ok) {
             if (response.status === 401) {
-                throw new Error("Unauthorized — click “API key” and set WEFT_API_KEY to submit writes.");
+                throw new Error("Sign in is required — use the Sign in button with a demo account.");
             }
             const message = body && body.error && body.error.message ? body.error.message : "Request failed (" + response.status + ")";
             throw new Error(message);
@@ -193,6 +205,67 @@
         }
     }
 
+    /* ---------------- login ---------------- */
+
+    function syncAuthUi() {
+        const label = $("accountLabel");
+        if (label) label.textContent = state.auth ? "Signed in: " + state.auth.username : "Sign in";
+        const btn = $("accountBtn");
+        if (btn) btn.classList.toggle("has-key", !!state.auth);
+        const out = $("logoutBtn");
+        if (out) out.hidden = !state.auth;
+    }
+
+    function showLogin(message) {
+        const overlay = $("loginOverlay");
+        if (!overlay) return;
+        overlay.hidden = false;
+        $("loginUser").value = state.auth ? state.auth.username : "requester";
+        $("loginPass").value = state.auth ? state.auth.password : "requester";
+        $("loginError").textContent = message || "";
+        setTimeout(() => $("loginUser").focus(), 0);
+    }
+
+    function hideLogin() {
+        const overlay = $("loginOverlay");
+        if (overlay) overlay.hidden = true;
+        if ($("loginError")) $("loginError").textContent = "";
+    }
+
+    async function verifyCredentials(username, password) {
+        const basic = toBasic(username, password);
+        const response = await fetch("/api/stats", { headers: { Accept: "application/json", Authorization: "Basic " + basic } });
+        if (response.status === 401) throw new Error("Wrong username or password.");
+        if (!response.ok) throw new Error("Sign in failed (" + response.status + ")");
+        return basic;
+    }
+
+    async function signIn(username, password) {
+        const basic = await verifyCredentials(username, password);
+        state.auth = { username: username, password: password, basic: basic };
+        localStorage.setItem("weft.auth", JSON.stringify({ username: username, password: password }));
+        state.detailSignature = "";
+        state.detail = null;
+        syncAuthUi();
+        hideLogin();
+        await loadWorkflow();
+        await refresh();
+        toast("Signed in as " + username);
+    }
+
+    function signOut() {
+        state.auth = null;
+        localStorage.removeItem("weft.auth");
+        state.detail = null;
+        state.detailSignature = "";
+        state.runs = [];
+        state.selectedRunId = null;
+        syncAuthUi();
+        renderRuns();
+        renderDetail();
+        showLogin("Signed out. Sign in to continue.");
+    }
+
     /* ---------------- stats + runs ---------------- */
 
     function renderStats(stats) {
@@ -257,6 +330,16 @@
 
     /* ---------------- run detail ---------------- */
 
+    function approvalVotes(decisions) {
+        if (!decisions || !decisions.length) return "";
+        return decisions.map((d) => `<div class="approval-vote ${esc(d.decision)}">
+            <span class="vote-subject">${esc(d.subject)}</span>
+            <span class="vote-decision">${d.decision === "approve" ? "approved" : "rejected"}</span>
+            ${d.roles && d.roles.length ? `<span class="vote-roles">${esc(d.roles.join(", "))}</span>` : ""}
+            ${d.comment ? `<span class="vote-comment">"${esc(d.comment)}"</span>` : ""}
+        </div>`).join("");
+    }
+
     function stepCard(step, run) {
         const status = step.status;
         let cls = "step-card";
@@ -269,6 +352,10 @@
 
         const duration = step.durationMs != null ? fmtDuration(step.durationMs) : "";
         const isReply = step.key === "reply";
+        const decisions = step.approvalDecisions || [];
+        const requiredApprovals = step.approvalsRequired || 1;
+        const approvedVotes = decisions.filter((d) => d.decision === "approve").length;
+        const eligibleRoles = (step.approverRoles || []).join(", ");
 
         let html = `<div class="${cls}">
             <div class="step-head">
@@ -284,21 +371,26 @@
             const draft = state.drafts[step.id] || "";
             const disabled = state.deciding ? " disabled" : "";
             html += `<div class="approval-box">
-                <div class="approval-label">Human decision required</div>
+                <div class="approval-label">Human decision required · ${approvedVotes} of ${requiredApprovals} approvals</div>
                 <div class="approval-prompt">${esc(step.approvalPrompt)}</div>
-                <div class="approval-expiry">expires ${esc(ago(step.approvalExpiresAt) === "just now" ? "soon" : "in " + remaining(step.approvalExpiresAt))} · attempt ${step.attempt} of ${step.maxAttempts}</div>
+                <div class="approval-expiry">expires ${esc(ago(step.approvalExpiresAt) === "just now" ? "soon" : "in " + remaining(step.approvalExpiresAt))} · attempt ${step.attempt} of ${step.maxAttempts}${eligibleRoles ? ` · eligible roles: <strong>${esc(eligibleRoles)}</strong>` : ""}</div>
+                ${decisions.length ? `<div class="approval-votes">${approvalVotes(decisions)}</div>` : ""}
                 <div class="approval-form">
                     <input type="text" maxlength="500" placeholder="Optional comment for the audit log" data-comment="${esc(step.id)}" value="${esc(draft)}">
                     <button type="button" class="reject-btn" data-decision="reject" data-step="${esc(step.id)}"${disabled}>Reject</button>
-                    <button type="button" class="approve-btn" data-decision="approve" data-step="${esc(step.id)}"${disabled}>Approve &amp; resume</button>
+                    <button type="button" class="approve-btn" data-decision="approve" data-step="${esc(step.id)}"${disabled}>${requiredApprovals > 1 && approvedVotes < requiredApprovals ? "Approve (vote)" : "Approve &amp; resume"}</button>
                 </div>
+                <div class="approval-actor">Acting as <strong>${esc(state.auth ? state.auth.username : "not signed in")}</strong>. ${requiredApprovals > 1 ? `Distinct eligible approvers are required (${requiredApprovals}). ` : ""}Switch accounts with the header button.</div>
             </div>`;
         }
 
         if (step.approvedBy) {
             const approved = step.output && step.output.approved === true;
-            const comment = step.output && step.output.comment ? ` — “${esc(step.output.comment)}”` : "";
+            const comment = step.output && step.output.comment ? ` - "${esc(step.output.comment)}"` : "";
             html += `<div class="approval-decided">${approved ? "Approved" : "Rejected"} by <strong>${esc(step.approvedBy)}</strong>${comment} · ${esc(ago(step.decidedAt))}</div>`;
+        }
+        if (decisions.length && status !== "WAITING_APPROVAL") {
+            html += `<div class="approval-votes final">${approvalVotes(decisions)}</div>`;
         }
 
         if (step.attempts && step.attempts.length && status !== "SKIPPED" && step.type !== "approval") {
@@ -449,6 +541,7 @@
 
     async function launch() {
         if (state.launching) return;
+        if (!state.auth) { showLogin("Sign in as requester to launch a run."); return; }
         const order = currentOrder();
         if (!order) { toast("Orders are still loading.", true); return; }
         const message = $("message").value.trim();
@@ -503,12 +596,13 @@
             const comment = (state.drafts[stepId] || "").trim();
             const updated = await api("/api/runs/" + encodeURIComponent(run.id) + "/steps/" + encodeURIComponent(stepId) + "/decision", {
                 method: "POST",
-                body: JSON.stringify({ decision: decision, decidedBy: "dashboard-reviewer", comment: comment })
+                body: JSON.stringify({ decision: decision, comment: comment })
             });
             delete state.drafts[stepId];
             state.detail = updated;
             state.detailSignature = JSON.stringify(updated);
-            toast(decision === "approve" ? "Approved — run resumed" : "Rejected — run stopped");
+            const stillWaiting = updated.status === "WAITING_APPROVAL";
+            toast(decision === "reject" ? "Rejected - run stopped" : stillWaiting ? "Approval recorded - waiting for another eligible approver" : "Approved - run resumed");
             renderDetail();
             refresh();
         } catch (e) {
@@ -523,7 +617,7 @@
 
     let refreshing = false;
     async function refresh() {
-        if (refreshing) return;
+        if (!state.auth || refreshing) return;
         refreshing = true;
         try {
             const statsPromise = api("/api/stats").then(renderStats).catch(() => {});
@@ -571,27 +665,50 @@
             if (button) decide(button.dataset.step, button.dataset.decision);
         });
 
-        const keyBtn = $("apiKeyBtn");
-        const syncKeyBtn = () => {
-            keyBtn.classList.toggle("has-key", !!state.apiKey);
-            keyBtn.title = state.apiKey ? "API key is set for this browser" : "Set X-API-Key for write requests";
-        };
-        keyBtn.addEventListener("click", () => {
-            const next = window.prompt("API key for write requests (stored in this browser only). Leave empty to clear:", state.apiKey);
-            if (next === null) return;
-            state.apiKey = next.trim();
-            if (state.apiKey) localStorage.setItem("weft.apiKey", state.apiKey);
-            else localStorage.removeItem("weft.apiKey");
-            syncKeyBtn();
-            toast(state.apiKey ? "API key saved for this browser" : "API key cleared");
+        $("accountBtn").addEventListener("click", () => showLogin());
+        $("loginCancel").addEventListener("click", hideLogin);
+        $("logoutBtn").addEventListener("click", signOut);
+        $("loginOverlay").addEventListener("click", (event) => {
+            if (event.target === $("loginOverlay")) hideLogin();
         });
-        syncKeyBtn();
+        $("loginForm").addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const username = $("loginUser").value.trim();
+            const password = $("loginPass").value;
+            if (!username || !password) {
+                $("loginError").textContent = "Enter a username and password.";
+                return;
+            }
+            $("loginError").textContent = "";
+            $("loginSubmit").disabled = true;
+            try {
+                await signIn(username, password);
+            } catch (e) {
+                $("loginError").textContent = e.message;
+            } finally {
+                $("loginSubmit").disabled = false;
+            }
+        });
     }
 
     async function start() {
         wire();
-        await Promise.all([loadOrders(), loadWorkflow()]);
-        refresh();
+        syncAuthUi();
+        await loadOrders();
+        if (state.auth) {
+            try {
+                await verifyCredentials(state.auth.username, state.auth.password);
+                await loadWorkflow();
+                refresh();
+            } catch (e) {
+                state.auth = null;
+                localStorage.removeItem("weft.auth");
+                syncAuthUi();
+                showLogin("Please sign in to continue.");
+            }
+        } else {
+            showLogin();
+        }
         setInterval(refresh, POLL_MS);
     }
 

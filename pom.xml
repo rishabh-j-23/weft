@@ -21,6 +21,7 @@
     <modules>
         <module>weft-core</module>
         <module>weft-spring-boot-starter</module>
+        <module>weft-spring-security-starter</module>
         <module>weft-demo</module>
     </modules>
 
@@ -41,8 +42,23 @@
                 <artifactId>weft-spring-boot-starter</artifactId>
                 <version>${project.version}</version>
             </dependency>
+            <dependency>
+                <groupId>dev.weft</groupId>
+                <artifactId>weft-spring-security-starter</artifactId>
+                <version>${project.version}</version>
+            </dependency>
         </dependencies>
     </dependencyManagement>
+
+    <!-- The publish workflow deploys tagged builds to GitHub Packages
+         (https://maven.pkg.github.com/<owner>/<repo>). Local `mvn install` is unaffected. -->
+    <distributionManagement>
+        <repository>
+            <id>github</id>
+            <name>GitHub Packages</name>
+            <url>https://maven.pkg.github.com/${env.GITHUB_REPOSITORY}</url>
+        </repository>
+    </distributionManagement>
 
     <build>
         <plugins>

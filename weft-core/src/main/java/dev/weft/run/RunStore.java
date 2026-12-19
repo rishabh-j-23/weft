@@ -26,16 +26,17 @@ public class RunStore {
     }
 
     public RunRow insert(UUID id, WorkflowRow workflow, String definitionJson, Map<String, Object> input,
-                         Map<String, Object> context, String idempotencyKey, String idempotencyFingerprint) {
+                         Map<String, Object> context, String idempotencyKey, String idempotencyFingerprint,
+                         String createdBy) {
         return jdbc.sql("""
                         INSERT INTO runs (id, workflow_id, workflow_name, workflow_version, definition,
                                           status, input, context, idempotency_key, idempotency_fingerprint,
-                                          current_step_index)
-                        VALUES (?, ?, ?, ?, ?::jsonb, 'RUNNING', ?::jsonb, ?::jsonb, ?, ?, -1)
+                                          created_by, current_step_index)
+                        VALUES (?, ?, ?, ?, ?::jsonb, 'RUNNING', ?::jsonb, ?::jsonb, ?, ?, ?, -1)
                         RETURNING *
                         """)
                 .params(id, workflow.id(), workflow.name(), workflow.version(), definitionJson,
-                        json.write(input), json.write(context), idempotencyKey, idempotencyFingerprint)
+                        json.write(input), json.write(context), idempotencyKey, idempotencyFingerprint, createdBy)
                 .query(mapper)
                 .single();
     }
@@ -144,6 +145,7 @@ public class RunStore {
                 json.readMap(rs.getString("input")),
                 json.readMap(rs.getString("context")),
                 rs.getString("idempotency_key"),
+                rs.getString("created_by"),
                 rs.getInt("current_step_index"),
                 rs.getString("error"),
                 RowSupport.instant(rs, "created_at"),

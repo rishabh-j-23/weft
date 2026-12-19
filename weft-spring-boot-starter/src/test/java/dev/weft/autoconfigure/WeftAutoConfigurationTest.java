@@ -16,6 +16,7 @@ import dev.weft.executor.LlmProvider;
 import dev.weft.executor.LlmResponse;
 import dev.weft.executor.MockLlmProvider;
 import dev.weft.executor.OpenAiCompatibleLlmProvider;
+import dev.weft.run.ApprovalDecisionStore;
 import dev.weft.run.ApprovalService;
 import dev.weft.run.RunService;
 import dev.weft.run.RunStore;
@@ -70,6 +71,7 @@ class WeftAutoConfigurationTest {
             assertThat(context).hasSingleBean(ApprovalService.class);
             assertThat(context).hasSingleBean(RunStore.class);
             assertThat(context).hasSingleBean(StepStore.class);
+            assertThat(context).hasSingleBean(ApprovalDecisionStore.class);
             assertThat(context).hasSingleBean(WeftMetrics.class);
             assertThat(context).hasSingleBean(WorkflowService.class);
             assertThat(context).hasSingleBean(WorkflowValidator.class);
@@ -157,6 +159,23 @@ class WeftAutoConfigurationTest {
                     WorkflowDefinition definition = new WorkflowDefinition("echo-flow", "", List.of(step));
                     assertThatCode(() -> context.getBean(WorkflowValidator.class).validate(definition))
                             .doesNotThrowAnyException();
+                });
+    }
+
+    @Test
+    void startsInAPlainAppWithoutAnyMeterRegistryBean() {
+        // A consuming app with no actuator/exporter on the classpath has no MeterRegistry bean.
+        // The starter must still start and use its in-process SimpleMeterRegistry fallback.
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(WeftAutoConfiguration.class))
+                .withPropertyValues("weft.worker.enabled=false")
+                .withBean(JdbcClient.class, () -> mock(JdbcClient.class))
+                .withBean(TransactionTemplate.class, () -> mock(TransactionTemplate.class))
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(WeftMetrics.class);
+                    assertThat(context).hasSingleBean(WorkerLoop.class);
+                    assertThat(context).doesNotHaveBean(MeterRegistry.class);
                 });
     }
 

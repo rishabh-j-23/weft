@@ -16,6 +16,7 @@ public record RunRow(
         Map<String, Object> input,
         Map<String, Object> context,
         String idempotencyKey,
+        String createdBy,
         int currentStepIndex,
         String error,
         Instant createdAt,

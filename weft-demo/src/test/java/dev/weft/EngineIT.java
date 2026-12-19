@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.weft.api.ApiException;
+import dev.weft.auth.Principal;
 import dev.weft.engine.StepLifecycleService;
 import dev.weft.engine.StepResult;
 import dev.weft.run.ApprovalService;
@@ -13,6 +14,7 @@ import dev.weft.run.CreateRunRequest;
 import dev.weft.run.RunService;
 import dev.weft.run.RunService.CreateResult;
 import dev.weft.run.RunStatus;
+import dev.weft.run.RunViews.ApprovalDecisionView;
 import dev.weft.run.RunViews.EventDetail;
 import dev.weft.run.RunViews.RunDetail;
 import dev.weft.run.RunViews.StepDetail;
@@ -30,6 +32,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -59,7 +62,8 @@ class EngineIT extends AbstractEngineIT {
     MeterRegistry meterRegistry;
 
     private UUID create(String workflow, Map<String, Object> input) {
-        return runs.create(new CreateRunRequest(workflow, input), null).run().id();
+        // Record a requester so demo workflows with separationOfDuties enabled can be approved.
+        return runs.create(new CreateRunRequest(workflow, input), null, "requester").run().id();
     }
 
     private static Map<String, Object> refundInput(int amount, String message) {
@@ -170,22 +174,44 @@ class EngineIT extends AbstractEngineIT {
         assertThat(lifecycle.claim("w2")).isEmpty();
         assertThat(waiting.steps()).extracting(StepDetail::key).doesNotContain("issue_refund");
 
-        approvals.decide(runId, approval.id(), new DecisionRequest("approve", "alice", "Within policy"));
+        // The demo refund-triage approval policy (from the workflow DSL) needs two distinct
+        // approvers holding REVIEWER or FINANCE; the run creator (requester) cannot approve.
+        approvals.decide(runId, approval.id(), new Principal("alice", Set.of("REVIEWER")),
+                new DecisionRequest("approve", null, "First check"));
+        RunDetail partially = runs.get(runId);
+        assertThat(partially.status()).isEqualTo(RunStatus.WAITING_APPROVAL);
+        StepDetail firstVote = step(partially, "approval");
+        assertThat(firstVote.status()).isEqualTo(StepStatus.WAITING_APPROVAL);
+        assertThat(firstVote.approvedBy()).isNull();
+        assertThat(firstVote.output()).isNull();
+        assertThat(firstVote.attempts()).extracting("status").containsExactly(AttemptStore.WAITING);
+        assertThat(firstVote.approvalDecisions()).extracting(ApprovalDecisionView::subject,
+                ApprovalDecisionView::decision).containsExactly(org.assertj.core.groups.Tuple.tuple("alice", "approve"));
+        assertThat(eventTypes(partially)).contains("approval.requested", "approval.vote_recorded")
+                .doesNotContain("approval.approved");
+        assertThat(lifecycle.claim("w2")).isEmpty();
+
+        approvals.decide(runId, approval.id(), new Principal("bob", Set.of("FINANCE")),
+                new DecisionRequest("approve", null, "Within policy"));
 
         RunDetail resumed = runs.get(runId);
         assertThat(resumed.status()).isEqualTo(RunStatus.RUNNING);
         StepDetail decided = step(resumed, "approval");
         assertThat(decided.status()).isEqualTo(StepStatus.SUCCEEDED);
-        assertThat(decided.approvedBy()).isEqualTo("alice");
+        assertThat(decided.approvedBy()).isEqualTo("bob");
         assertThat(decided.decidedAt()).isNotNull();
         Map<?, ?> decidedOutput = (Map<?, ?>) decided.output();
         assertThat(decidedOutput.get("approved")).isEqualTo(true);
-        assertThat(decidedOutput.get("decidedBy")).isEqualTo("alice");
+        assertThat(decidedOutput.get("decidedBy")).isEqualTo("bob");
         assertThat(decidedOutput.get("comment")).isEqualTo("Within policy");
+        assertThat(decidedOutput.get("requiredApprovals")).isEqualTo(2);
+        assertThat(decidedOutput.get("approvers")).isEqualTo(List.of("alice", "bob"));
         assertThat(decided.attempts()).extracting("status").containsExactly(AttemptStore.APPROVED);
+        assertThat(decided.approvalDecisions()).hasSize(2);
         assertThat(resumed.steps()).extracting(StepDetail::key).contains("issue_refund");
         assertThat(step(resumed, "issue_refund").status()).isEqualTo(StepStatus.QUEUED);
-        assertThat(eventTypes(resumed)).contains("approval.requested", "approval.approved", "step.queued");
+        assertThat(eventTypes(resumed)).contains("approval.requested", "approval.vote_recorded",
+                "approval.approved", "step.queued");
 
         StepRow next = claim("w2");
         assertThat(next.stepKey()).isEqualTo("issue_refund");
@@ -195,8 +221,9 @@ class EngineIT extends AbstractEngineIT {
         assertThat(lifecycle.complete(reply, "w2", StepResult.of("Done.", 2))).isTrue();
         assertThat(runs.get(runId).status()).isEqualTo(RunStatus.SUCCEEDED);
 
-        // A second decision on the already-decided step is a conflict, not a second resume.
-        assertThatThrownBy(() -> approvals.decide(runId, approval.id(), new DecisionRequest("approve", "bob", null)))
+        // A third decision on the already-decided step is a conflict, not another resume.
+        assertThatThrownBy(() -> approvals.decide(runId, approval.id(), new Principal("carol", Set.of("REVIEWER")),
+                new DecisionRequest("approve", null, null)))
                 .isInstanceOf(ApiException.class)
                 .satisfies(e -> assertThat(((ApiException) e).code()).isEqualTo("APPROVAL_NOT_PENDING"));
     }
@@ -206,7 +233,8 @@ class EngineIT extends AbstractEngineIT {
         UUID runId = parkAtApproval("w1");
         UUID approvalStepId = step(runs.get(runId), "approval").id();
 
-        approvals.decide(runId, approvalStepId, new DecisionRequest("reject", "bob", "Looks like fraud"));
+        approvals.decide(runId, approvalStepId, new Principal("bob", Set.of("REVIEWER")),
+                new DecisionRequest("reject", null, "Looks like fraud"));
 
         RunDetail detail = runs.get(runId);
         assertThat(detail.status()).isEqualTo(RunStatus.FAILED);
@@ -224,13 +252,17 @@ class EngineIT extends AbstractEngineIT {
         UUID approvalStepId = step(runs.get(runId), "approval").id();
         UUID triageStepId = step(runs.get(runId), "triage").id();
 
-        assertThatThrownBy(() -> approvals.decide(runId, approvalStepId, new DecisionRequest("maybe", "bob", null)))
+        Principal reviewer = new Principal("bob", Set.of("REVIEWER"));
+        assertThatThrownBy(() -> approvals.decide(runId, approvalStepId, reviewer,
+                new DecisionRequest("maybe", null, null)))
                 .isInstanceOf(ApiException.class)
                 .satisfies(e -> assertThat(((ApiException) e).code()).isEqualTo("INVALID_DECISION"));
-        assertThatThrownBy(() -> approvals.decide(runId, triageStepId, new DecisionRequest("approve", "bob", null)))
+        assertThatThrownBy(() -> approvals.decide(runId, triageStepId, reviewer,
+                new DecisionRequest("approve", null, null)))
                 .isInstanceOf(ApiException.class)
                 .satisfies(e -> assertThat(((ApiException) e).code()).isEqualTo("NOT_AN_APPROVAL_STEP"));
-        assertThatThrownBy(() -> approvals.decide(UUID.randomUUID(), approvalStepId, new DecisionRequest("approve", "bob", null)))
+        assertThatThrownBy(() -> approvals.decide(UUID.randomUUID(), approvalStepId, reviewer,
+                new DecisionRequest("approve", null, null)))
                 .isInstanceOf(ApiException.class)
                 .satisfies(e -> assertThat(((ApiException) e).code()).isEqualTo("STEP_NOT_FOUND"));
         assertThat(runs.get(runId).status()).isEqualTo(RunStatus.WAITING_APPROVAL);

@@ -43,6 +43,11 @@ management:
 
 weft:
   api-key: ${WEFT_API_KEY:}
+  # Optional Spring Security integration (weft-spring-security-starter). Mode "basic" uses
+  # the demo accounts in DemoSecurityConfiguration; "jwt" expects spring.security.oauth2.*.
+  security:
+    enabled: ${WEFT_SECURITY_ENABLED:true}
+    mode: ${WEFT_SECURITY_MODE:basic}
   # Base URL workflows use to call back into this instance (the demo CRM/refund tools).
   base-url: ${WEFT_BASE_URL:http://localhost:${server.port:8088}}
   worker:

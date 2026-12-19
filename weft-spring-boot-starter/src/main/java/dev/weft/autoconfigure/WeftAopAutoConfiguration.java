@@ -3,7 +3,9 @@ package dev.weft.autoconfigure;
 import dev.weft.aop.AgentToolAspect;
 import dev.weft.tool.ToolRegistry;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.aspectj.lang.annotation.Aspect;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -26,7 +28,9 @@ public class WeftAopAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean(AgentToolAspect.class)
-    public AgentToolAspect weftAgentToolAspect(MeterRegistry registry) {
-        return new AgentToolAspect(registry);
+    public AgentToolAspect weftAgentToolAspect(ObjectProvider<MeterRegistry> registry) {
+        // Same fallback as WeftMetrics: instrument in-process even when the app has no
+        // MeterRegistry bean; an actuator/Prometheus registry is used automatically when present.
+        return new AgentToolAspect(registry.getIfAvailable(SimpleMeterRegistry::new));
     }
 }

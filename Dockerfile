@@ -8,9 +8,11 @@ WORKDIR /build
 COPY pom.xml .
 COPY weft-core/pom.xml weft-core/
 COPY weft-spring-boot-starter/pom.xml weft-spring-boot-starter/
+COPY weft-spring-security-starter/pom.xml weft-spring-security-starter/
 COPY weft-demo/pom.xml weft-demo/
 COPY weft-core/src weft-core/src
 COPY weft-spring-boot-starter/src weft-spring-boot-starter/src
+COPY weft-spring-security-starter/src weft-spring-security-starter/src
 COPY weft-demo/src weft-demo/src
 RUN mvn -B -q -DskipTests -pl weft-demo -am package
 

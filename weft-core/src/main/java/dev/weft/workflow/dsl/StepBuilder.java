@@ -7,6 +7,9 @@ import dev.weft.workflow.RetryPolicy;
 import dev.weft.workflow.StepDefinition;
 import dev.weft.workflow.StepType;
 import dev.weft.workflow.ToolConfig;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -29,6 +32,9 @@ public final class StepBuilder {
     private LlmConfig llm;
     private HttpConfig http;
     private ApprovalConfig approval;
+    private List<String> approverRoles;
+    private Integer requiredApprovals;
+    private Boolean separationOfDuties;
     private ToolConfig tool;
 
     public StepBuilder(String key) {
@@ -118,6 +124,33 @@ public final class StepBuilder {
         return approval(new ApprovalConfig(description, timeoutSeconds));
     }
 
+    /**
+     * Roles eligible to decide this approval step (any one of them). An empty list means
+     * any authenticated approver. Values are compared case-insensitively; a leading
+     * {@code ROLE_} is ignored.
+     */
+    public StepBuilder approvers(String... roles) {
+        this.approverRoles = roles == null ? new ArrayList<>() : new ArrayList<>(Arrays.asList(roles));
+        return this;
+    }
+
+    /**
+     * Number of distinct approving principals required before the step succeeds
+     * (default 1). A rejection by any eligible principal still vetoes immediately.
+     */
+    public StepBuilder requiredApprovals(int count) {
+        this.requiredApprovals = count;
+        return this;
+    }
+
+    /**
+     * When true, the principal that submitted the run cannot decide this step.
+     */
+    public StepBuilder separationOfDuties(boolean enabled) {
+        this.separationOfDuties = enabled;
+        return this;
+    }
+
     /* ----------------------------------------------------------------- tool */
 
     /**
@@ -139,7 +172,11 @@ public final class StepBuilder {
             throw new IllegalStateException("Step '" + key
                     + "' needs one of llm(...), http(...), approval(...), or tool(...)");
         }
-        return new StepDefinition(key, name, type, when, retry, llm, http, approval, tool);
+        ApprovalConfig effectiveApproval = approval;
+        if (approval != null && (approverRoles != null || requiredApprovals != null || separationOfDuties != null)) {
+            effectiveApproval = approval.with(approverRoles, requiredApprovals, separationOfDuties);
+        }
+        return new StepDefinition(key, name, type, when, retry, llm, http, effectiveApproval, tool);
     }
 
     private void claim(StepType next) {

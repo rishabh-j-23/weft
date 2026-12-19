@@ -170,6 +170,45 @@ class WorkflowValidatorTest {
     }
 
     @Test
+    void approvalPolicyFieldsAreValidated() {
+        StepDefinition badRole = new StepDefinition("gate", null, StepType.APPROVAL, null, null, null, null,
+                new ApprovalConfig("Approve?", 60, List.of("bad role!"), 1, true));
+        assertInvalid(definition(badRole), "invalid role name");
+
+        StepDefinition duplicateRole = new StepDefinition("gate", null, StepType.APPROVAL, null, null, null, null,
+                new ApprovalConfig("Approve?", 60, List.of("Reviewer", "reviewer"), 1, null));
+        assertInvalid(definition(duplicateRole), "more than once");
+
+        StepDefinition tooManyApprovals = new StepDefinition("gate", null, StepType.APPROVAL, null, null, null, null,
+                new ApprovalConfig("Approve?", 60, List.of("REVIEWER"), 11, null));
+        assertInvalid(definition(tooManyApprovals), "requiredApprovals must be between 1 and 10");
+
+        List<String> elevenRoles = List.of("R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11");
+        StepDefinition tooManyRoles = new StepDefinition("gate", null, StepType.APPROVAL, null, null, null, null,
+                new ApprovalConfig("Approve?", 60, elevenRoles, 1, null));
+        assertInvalid(definition(tooManyRoles), "at most 10 roles");
+
+        StepDefinition valid = new StepDefinition("gate", null, StepType.APPROVAL, null, null, null, null,
+                new ApprovalConfig("Approve?", 60, List.of("REVIEWER", "FINANCE"), 2, true));
+        assertThatCode(() -> validator.validate(definition(valid))).doesNotThrowAnyException();
+        assertThat(valid.approval().effectiveRequiredApprovals()).isEqualTo(2);
+        assertThat(valid.approval().separationOfDutiesEnabled()).isTrue();
+    }
+
+    @Test
+    void legacyApprovalConfigKeepsSingleApproverDefaults() {
+        ApprovalConfig legacy = new ApprovalConfig("Approve?", 60);
+        assertThat(legacy.approverRolesOrEmpty()).isEmpty();
+        assertThat(legacy.effectiveRequiredApprovals()).isEqualTo(1);
+        assertThat(legacy.separationOfDutiesEnabled()).isFalse();
+        assertThat(legacy.timeoutOrDefault()).isEqualTo(60);
+        assertThat(new ApprovalConfig(null, 10).with(List.of("REVIEWER"), 2, true))
+                .extracting(ApprovalConfig::approverRoles, ApprovalConfig::requiredApprovals,
+                        ApprovalConfig::separationOfDuties)
+                .containsExactly(List.of("REVIEWER"), 2, true);
+    }
+
+    @Test
     void retryPolicyBoundsAreEnforced() {
         StepDefinition tooMany = new StepDefinition("a", null, StepType.LLM, null,
                 new RetryPolicy(11, 100L, 2.0, 1000L), new LlmConfig(null, null, "hi", 0.0, 10, false), null, null);

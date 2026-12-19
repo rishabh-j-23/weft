@@ -1,7 +1,6 @@
 package dev.weft.demo;
 
 import dev.weft.demo.tools.ToolNames;
-import dev.weft.workflow.ApprovalConfig;
 import dev.weft.workflow.HttpConfig;
 import dev.weft.workflow.LlmConfig;
 import dev.weft.workflow.dsl.Workflow;
@@ -25,8 +24,9 @@ public class WorkflowConfiguration {
     public Workflow refundTriage() {
         return Workflow.named("refund-triage")
                 .description("Classifies a customer refund request with an LLM, checks the order with a Java tool, "
-                        + "pauses for a human when the amount is over INR 250 or the request is high-risk, issues an "
-                        + "idempotent refund, and drafts the reply.")
+                        + "pauses for two distinct human approvers (REVIEWER or FINANCE, never the requester) "
+                        + "when the amount is over INR 250 or the request is high-risk, issues an idempotent "
+                        + "refund, and drafts the reply.")
                 .step("triage", s -> s
                         .name("Classify request with LLM")
                         .retry(2, 200, 2.0, 1000)
@@ -45,10 +45,12 @@ public class WorkflowConfiguration {
                 .step("approval", s -> s
                         .name("Human approval")
                         .when("input.amount > 250 or steps.triage.output.risk == 'high'")
-                        .approval(new ApprovalConfig(
-                                "Approve a refund of INR {{ input.amount }} for {{ input.orderId }} "
-                                        + "({{ steps.lookup_order.output.item }})? Triage says: {{ steps.triage.output.reason }}",
-                                3600)))
+                        .approval("Approve a refund of INR {{ input.amount }} for {{ input.orderId }} "
+                                + "({{ steps.lookup_order.output.item }})? Triage says: {{ steps.triage.output.reason }}",
+                                3600)
+                        .approvers("REVIEWER", "FINANCE")
+                        .requiredApprovals(2)
+                        .separationOfDuties(true))
                 .step("issue_refund", s -> s
                         .name("Issue refund")
                         .when("steps.triage.output.decision == 'approve'")

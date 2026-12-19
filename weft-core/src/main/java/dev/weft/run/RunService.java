@@ -24,6 +24,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 public class RunService {
 
     private static final int MAX_INPUT_BYTES = 65_536;
+    private static final int MAX_CREATED_BY = 200;
 
     private final RunStore runs;
     private final StepStore steps;
@@ -31,20 +32,22 @@ public class RunService {
     private final EventStore events;
     private final WorkflowStore workflows;
     private final RunViewFactory views;
+    private final ApprovalDecisionStore decisions;
     private final Advancer advancer;
     private final WeftMetrics metrics;
     private final JsonCodec json;
     private final TransactionTemplate tx;
 
     public RunService(RunStore runs, StepStore steps, AttemptStore attempts, EventStore events,
-                      WorkflowStore workflows, RunViewFactory views, Advancer advancer, WeftMetrics metrics,
-                      JsonCodec json, TransactionTemplate tx) {
+                      WorkflowStore workflows, RunViewFactory views, ApprovalDecisionStore decisions,
+                      Advancer advancer, WeftMetrics metrics, JsonCodec json, TransactionTemplate tx) {
         this.runs = runs;
         this.steps = steps;
         this.attempts = attempts;
         this.events = events;
         this.workflows = workflows;
         this.views = views;
+        this.decisions = decisions;
         this.advancer = advancer;
         this.metrics = metrics;
         this.json = json;
@@ -54,8 +57,22 @@ public class RunService {
     public record CreateResult(RunDetail run, boolean replayed) {
     }
 
+    /**
+     * Submits a run without a recorded creator (used by callers that authenticate outside
+     * the request, tests, or unsecured setups). Equivalent to passing a null creator.
+     */
     public CreateResult create(CreateRunRequest request, String idempotencyKeyHeader) {
+        return create(request, idempotencyKeyHeader, null);
+    }
+
+    /**
+     * Submits a run and records who requested it ({@code runs.created_by}). The creator is
+     * what separation-of-duties approval policies compare against, so the HTTP layer passes
+     * the authenticated principal's subject here.
+     */
+    public CreateResult create(CreateRunRequest request, String idempotencyKeyHeader, String createdBy) {
         String key = normaliseKey(idempotencyKeyHeader);
+        String creator = normaliseCreator(createdBy);
         Map<String, Object> input = request.input() == null ? Map.of() : request.input();
         String fingerprint = fingerprint(request.workflow(), input);
 
@@ -68,7 +85,7 @@ public class RunService {
 
         UUID runId;
         try {
-            runId = tx.execute(status -> createInTransaction(request.workflow(), input, key, fingerprint));
+            runId = tx.execute(status -> createInTransaction(request.workflow(), input, key, fingerprint, creator));
         } catch (DataIntegrityViolationException e) {
             // Two concurrent submissions with the same Idempotency-Key: one won the
             // unique index, the other lost. Return the winner's run instead of an error.
@@ -87,7 +104,8 @@ public class RunService {
     public RunDetail get(UUID runId) {
         RunRow run = runs.findById(runId)
                 .orElseThrow(() -> ApiException.notFound("RUN_NOT_FOUND", "No run with id " + runId));
-        return views.detail(run, steps.findByRunId(runId), attempts.findByRunId(runId), events.findByRunId(runId));
+        return views.detail(run, steps.findByRunId(runId), attempts.findByRunId(runId), events.findByRunId(runId),
+                decisions.findByRunId(runId));
     }
 
     public List<RunSummary> list(RunStatus status, int requestedLimit) {
@@ -95,7 +113,8 @@ public class RunService {
         return runs.list(status, limit);
     }
 
-    private UUID createInTransaction(String workflowName, Map<String, Object> input, String key, String fingerprint) {
+    private UUID createInTransaction(String workflowName, Map<String, Object> input, String key, String fingerprint,
+                                     String createdBy) {
         WorkflowRow workflow = workflows.findByName(workflowName)
                 .orElseThrow(() -> ApiException.notFound("WORKFLOW_NOT_FOUND",
                         "No workflow named '" + workflowName + "'"));
@@ -108,7 +127,8 @@ public class RunService {
         context.put("input", input);
         context.put("steps", Map.of());
 
-        RunRow run = runs.insert(runId, workflow, json.write(workflow.definition()), input, context, key, fingerprint);
+        RunRow run = runs.insert(runId, workflow, json.write(workflow.definition()), input, context, key, fingerprint,
+                createdBy);
         events.append(runId, "run.created", payload("workflow", workflow.name(), "version", workflow.version()));
         metrics.runCreated(workflow.name());
         advancer.startNextStep(run, 0, context);
@@ -147,5 +167,16 @@ public class RunService {
             throw ApiException.badRequest("INVALID_IDEMPOTENCY_KEY", "Idempotency-Key must be at most 200 characters");
         }
         return key;
+    }
+
+    private static String normaliseCreator(String createdBy) {
+        if (createdBy == null || createdBy.isBlank()) {
+            return null;
+        }
+        String creator = createdBy.trim();
+        if (creator.length() > MAX_CREATED_BY) {
+            throw ApiException.badRequest("INVALID_PRINCIPAL", "createdBy must be at most " + MAX_CREATED_BY + " characters");
+        }
+        return creator;
     }
 }

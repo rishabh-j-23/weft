@@ -30,8 +30,8 @@
         <div class="stat"><span class="stat-value" id="statRefunds">–</span><span class="stat-label">refunds issued</span></div>
     </div>
     <div class="topbar-right">
-        <button class="ghost-btn" id="apiKeyBtn" title="Set X-API-Key for write requests">API key</button>
-        <a class="ghost-btn" href="/actuator/prometheus" target="_blank" rel="noopener">Metrics</a>
+        <button class="ghost-btn" id="accountBtn" title="Sign in or switch demo user (HTTP Basic)"><span id="accountLabel">Sign in</span></button>
+        <a class="ghost-btn" href="/actuator/prometheus" target="_blank" rel="noopener" title="Actuator metrics (admin only)">Metrics</a>
     </div>
 </header>
 
@@ -95,6 +95,30 @@
         <div id="detail" hidden></div>
     </section>
 </main>
+
+<div class="login-overlay" id="loginOverlay" hidden>
+    <form class="login-card" id="loginForm" autocomplete="off">
+        <div class="login-title">Sign in to the weft demo</div>
+        <p class="login-sub">Stateless HTTP Basic accounts. Username and password are the same in this local demo; use <strong>Sign in</strong> in the header at any time to switch approver.</p>
+        <div class="login-accounts">
+            <div><code>requester</code><span>launch runs, view</span></div>
+            <div><code>reviewer</code><span>first approval · can also launch (separation of duties applies)</span></div>
+            <div><code>finance</code><span>second approval</span></div>
+            <div><code>admin</code><span>register workflows, Prometheus metrics</span></div>
+        </div>
+        <label class="field-label" for="loginUser">Username</label>
+        <input id="loginUser" name="username" autocomplete="username" spellcheck="false" value="requester">
+        <label class="field-label" for="loginPass">Password</label>
+        <input id="loginPass" name="password" type="password" autocomplete="current-password" value="requester">
+        <div class="login-actions">
+            <button type="button" class="ghost-btn" id="logoutBtn" hidden>Sign out</button>
+            <span class="spacer"></span>
+            <button type="button" class="ghost-btn" id="loginCancel">Cancel</button>
+            <button type="submit" class="primary-btn" id="loginSubmit">Sign in</button>
+        </div>
+        <p class="login-error" id="loginError" role="alert"></p>
+    </form>
+</div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="/app.js"></script>

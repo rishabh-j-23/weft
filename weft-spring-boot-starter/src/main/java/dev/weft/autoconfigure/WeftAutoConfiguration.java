@@ -13,6 +13,7 @@ import dev.weft.executor.LlmPricing;
 import dev.weft.executor.LlmProvider;
 import dev.weft.executor.MockLlmProvider;
 import dev.weft.executor.OpenAiCompatibleLlmProvider;
+import dev.weft.run.ApprovalDecisionStore;
 import dev.weft.run.ApprovalService;
 import dev.weft.run.AttemptStore;
 import dev.weft.run.EventStore;
@@ -27,6 +28,7 @@ import dev.weft.workflow.WorkflowStore;
 import dev.weft.workflow.WorkflowValidator;
 import dev.weft.workflow.dsl.Workflow;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.net.http.HttpClient;
 import java.time.Clock;
 import java.time.Duration;
@@ -185,6 +187,12 @@ public class WeftAutoConfiguration {
     }
 
     @Bean
+    @ConditionalOnMissingBean(ApprovalDecisionStore.class)
+    public ApprovalDecisionStore weftApprovalDecisionStore(JdbcClient jdbc) {
+        return new ApprovalDecisionStore(jdbc);
+    }
+
+    @Bean
     @ConditionalOnMissingBean(EventStore.class)
     public EventStore weftEventStore(JdbcClient jdbc, JsonCodec json) {
         return new EventStore(jdbc, json);
@@ -198,10 +206,15 @@ public class WeftAutoConfiguration {
 
     /* ------------------------------------------------------------------- engine */
 
+    /**
+     * Uses the application's MeterRegistry when one exists (Boot actuator/metrics
+     * auto-configuration) and falls back to a private SimpleMeterRegistry otherwise, so the
+     * engine starts in a plain Spring Boot app that has no actuator or exporter on the classpath.
+     */
     @Bean
     @ConditionalOnMissingBean(WeftMetrics.class)
-    public WeftMetrics weftMetrics(MeterRegistry registry, StepStore steps) {
-        return new WeftMetrics(registry, steps);
+    public WeftMetrics weftMetrics(ObjectProvider<MeterRegistry> registry, StepStore steps) {
+        return new WeftMetrics(registry.getIfAvailable(SimpleMeterRegistry::new), steps);
     }
 
     @Bean
@@ -223,17 +236,17 @@ public class WeftAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean(RunService.class)
     public RunService weftRunService(RunStore runs, StepStore steps, AttemptStore attempts, EventStore events,
-                                     WorkflowStore workflows, RunViewFactory views, Advancer advancer,
-                                     WeftMetrics metrics, JsonCodec json, TransactionTemplate tx) {
-        return new RunService(runs, steps, attempts, events, workflows, views, advancer, metrics, json, tx);
+                                     WorkflowStore workflows, RunViewFactory views, ApprovalDecisionStore decisions,
+                                     Advancer advancer, WeftMetrics metrics, JsonCodec json, TransactionTemplate tx) {
+        return new RunService(runs, steps, attempts, events, workflows, views, decisions, advancer, metrics, json, tx);
     }
 
     @Bean
     @ConditionalOnMissingBean(ApprovalService.class)
     public ApprovalService weftApprovalService(StepStore steps, RunStore runs, AttemptStore attempts, EventStore events,
-                                               RunViewFactory views, Advancer advancer, WeftMetrics metrics,
-                                               TransactionTemplate tx, Clock clock) {
-        return new ApprovalService(steps, runs, attempts, events, views, advancer, metrics, tx, clock);
+                                               ApprovalDecisionStore decisions, RunViewFactory views, Advancer advancer,
+                                               WeftMetrics metrics, TransactionTemplate tx, Clock clock) {
+        return new ApprovalService(steps, runs, attempts, events, decisions, views, advancer, metrics, tx, clock);
     }
 
     /* ------------------------------------------------------------------ executors */

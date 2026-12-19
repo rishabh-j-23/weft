@@ -25,6 +25,14 @@ import org.springframework.test.web.servlet.MockMvc;
 @SpringBootTest(classes = WeftDemoApplication.class, properties = {
         "weft.worker.enabled=false",
         "weft.api-key=top-secret",
+        "weft.security.enabled=false",
+        // The demo has spring-boot-starter-security on the classpath via the optional
+        // security starter; exclude Boot's default chain to test the starter's own API-key mode.
+        "spring.autoconfigure.exclude=org.springframework.boot.autoconfigure.security.servlet.SecurityAutoConfiguration,"
+                + "org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration,"
+                + "org.springframework.boot.autoconfigure.security.servlet.SecurityFilterAutoConfiguration,"
+                + "org.springframework.boot.autoconfigure.security.oauth2.resource.servlet.OAuth2ResourceServerAutoConfiguration,"
+                + "org.springframework.boot.actuate.autoconfigure.security.servlet.ManagementWebSecurityAutoConfiguration",
         "spring.main.banner-mode=off"
 })
 @AutoConfigureMockMvc

@@ -18,6 +18,10 @@
  * The crash-probe workflow (a slow 9 s HTTP step followed by an LLM step) is a Java
  * Workflow bean in weft-demo; no runtime registration call is needed.
  *
+ * The demo API uses HTTP Basic. Defaults match demo accounts: the script acts as
+ * requester/requester and approves with reviewer/reviewer and finance/finance
+ * (override with --user, --password, --reviewer user:pass, --finance user:pass).
+ *
  * State is kept in loadtest/results/chaos-state.json between invocations.
  */
 
@@ -30,6 +34,16 @@ const flags = parseFlags(args.slice(1));
 const base = (flags.url || process.env.WEFT_BASE_URL || "http://localhost:8088").replace(/\/+$/, "");
 const apiKey = flags.apiKey || process.env.WEFT_API_KEY || "";
 const statePath = resolve(flags.state || "loadtest/results/chaos-state.json");
+const defaultCredential = parseCredential(`${flags.user || process.env.WEFT_USER || "requester"}:${flags.password || process.env.WEFT_PASSWORD || flags.user || "requester"}`);
+const reviewer = parseCredential(flags.reviewer || process.env.WEFT_REVIEWER || "reviewer:reviewer");
+const finance = parseCredential(flags.finance || process.env.WEFT_FINANCE || "finance:finance");
+
+function parseCredential(text) {
+  const value = String(text);
+  const index = value.indexOf(":");
+  if (index <= 0) throw new Error("credentials must be given as user:password");
+  return { user: value.slice(0, index), basic: Buffer.from(value, "utf8").toString("base64") };
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function parseFlags(argv) {
@@ -52,9 +66,10 @@ function saveState(state) {
   writeFileSync(statePath, JSON.stringify(state, null, 2));
 }
 
-async function call(method, path, body, headers = {}) {
+async function call(method, path, body, headers = {}, credential = defaultCredential) {
   const finalHeaders = { Accept: "application/json", ...headers };
   if (body !== undefined) finalHeaders["Content-Type"] = "application/json";
+  if (credential && !finalHeaders.Authorization) finalHeaders.Authorization = "Basic " + credential.basic;
   if (apiKey && method !== "GET") finalHeaders["X-API-Key"] = apiKey;
   const response = await fetch(base + path, {
     method,
@@ -123,11 +138,15 @@ async function resumeApproval() {
   if (!state.waitingRunId) throw new Error("No waitingRunId in state; run start-waiting first");
   const before = await call("GET", `/api/runs/${state.waitingRunId}`);
   console.log(`after restart: status=${before.status} approval=${before.steps.find((s) => s.key === "approval").status} prompt="${before.steps.find((s) => s.key === "approval").approvalPrompt}"`);
+  // Two distinct eligible approvers (REVIEWER and FINANCE) complete the quorum.
   await call("POST", `/api/runs/${state.waitingRunId}/steps/${state.waitingApprovalStepId}/decision`, {
     decision: "approve",
-    decidedBy: "chaos-operator",
-    comment: "Approved after the app was hard-killed and restarted"
-  });
+    comment: "Approved by reviewer after the app was hard-killed and restarted"
+  }, {}, reviewer);
+  await call("POST", `/api/runs/${state.waitingRunId}/steps/${state.waitingApprovalStepId}/decision`, {
+    decision: "approve",
+    comment: "Second approval by finance after the restart"
+  }, {}, finance);
   const done = await waitFor(state.waitingRunId, (r) => r.status === "SUCCEEDED" || r.status === "FAILED", 20000, "terminal status after approval");
   const summary = stepsSummary(done);
   summary.refund = done.steps.find((s) => s.key === "issue_refund").output;
