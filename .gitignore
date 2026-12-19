@@ -1,0 +1,10 @@
+target/
+.idea/
+.vscode/
+*.iml
+.classpath
+.project
+.settings/
+.env
+*.log
+loadtest/results/chaos-state.json.tmp

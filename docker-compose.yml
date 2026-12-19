@@ -1,0 +1,90 @@
+# Default: `docker compose up -d` starts PostgreSQL only (for running the app from
+# your IDE or `mvn spring-boot:run`). Full stack: `docker compose --profile full up -d --build`.
+#
+# Host ports were picked to avoid the usual suspects already running locally:
+#   Postgres 5433 (not 5432), app 8088 (not 8080), Grafana 3001 (not 3000).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: weft-postgres
+    environment:
+      POSTGRES_DB: weft
+      POSTGRES_USER: weft
+      POSTGRES_PASSWORD: weft
+    ports:
+      - "5433:5432"
+    volumes:
+      - weft-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U weft -d weft"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  app:
+    profiles: ["full"]
+    build:
+      context: .
+    container_name: weft-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: weft
+      DB_USER: weft
+      DB_PASSWORD: weft
+      # HTTP tool steps call the demo CRM/refund endpoints back on this same instance.
+      WEFT_BASE_URL: http://localhost:8088
+      WEFT_WORKER_CONCURRENCY: 16
+      WEFT_LLM_PROVIDER: ${WEFT_LLM_PROVIDER:-mock}
+      WEFT_LLM_API_KEY: ${WEFT_LLM_API_KEY:-}
+      WEFT_API_KEY: ${WEFT_API_KEY:-}
+    ports:
+      - "8088:8088"
+    restart: unless-stopped
+
+  prometheus:
+    profiles: ["full"]
+    image: prom/prometheus:v2.55.1
+    container_name: weft-prometheus
+    depends_on:
+      - app
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./ops/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - weft-prom-data:/prometheus
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+
+  grafana:
+    profiles: ["full"]
+    image: grafana/grafana:11.3.0
+    container_name: weft-grafana
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/weft.json
+    volumes:
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - weft-grafana-data:/var/lib/grafana
+    ports:
+      - "3001:3000"
+    restart: unless-stopped
+
+volumes:
+  weft-pgdata:
+  weft-prom-data:
+  weft-grafana-data:

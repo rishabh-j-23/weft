@@ -1,0 +1,106 @@
+{
+  "label": "baseline-400",
+  "startedAt": "2026-12-19T14:24:51.365Z",
+  "config": {
+    "url": "http://localhost:8088",
+    "runs": 400,
+    "concurrency": 32,
+    "scenario": "auto",
+    "faultRate": 0,
+    "reviewDelayMs": 0,
+    "pollMs": 15,
+    "maxPollMs": 150,
+    "timeoutMs": 120000,
+    "label": "baseline-400",
+    "keyPrefix": "load",
+    "out": "loadtest/results/baseline-400.json",
+    "apiKey": ""
+  },
+  "wallMs": 9252.87,
+  "wallSeconds": 9.25,
+  "throughputRunsPerSecond": 43.23,
+  "statusCounts": {
+    "SUCCEEDED": 400
+  },
+  "submitLatencyMs": {
+    "n": 400,
+    "min": 15.81,
+    "mean": 36.82,
+    "p50": 29.68,
+    "p90": 56.74,
+    "p95": 93.09,
+    "p99": 124.87,
+    "max": 146.38
+  },
+  "endToEndLatencyMs": {
+    "n": 400,
+    "min": 308,
+    "mean": 692.48,
+    "p50": 656.29,
+    "p90": 829.21,
+    "p95": 900.53,
+    "p99": 1015.01,
+    "max": 1037.81
+  },
+  "approvalWaitMs": {
+    "n": 0
+  },
+  "stepDurationMs": {
+    "triage": {
+      "n": 400,
+      "min": 0,
+      "mean": 0,
+      "p50": 0,
+      "p90": 0,
+      "p95": 0,
+      "p99": 0,
+      "max": 0
+    },
+    "lookup_order": {
+      "n": 400,
+      "min": 21,
+      "mean": 28.36,
+      "p50": 28,
+      "p90": 35,
+      "p95": 35,
+      "p99": 36,
+      "max": 39
+    },
+    "approval": {
+      "n": 0
+    },
+    "issue_refund": {
+      "n": 400,
+      "min": 25,
+      "mean": 35.53,
+      "p50": 35,
+      "p90": 43,
+      "p95": 45,
+      "p99": 51,
+      "max": 60
+    },
+    "reply": {
+      "n": 400,
+      "min": 0,
+      "mean": 0,
+      "p50": 0,
+      "p90": 0,
+      "p95": 0,
+      "p99": 0,
+      "max": 0
+    }
+  },
+  "observedRetryEvents": 0,
+  "observedLeaseExpiredEvents": 0,
+  "approvalStepsSkipped": 400,
+  "serverStatsDelta": {
+    "runs": 400,
+    "retries": 0,
+    "leaseRecoveries": 0,
+    "refunds": 400,
+    "llmPromptTokens": 80790,
+    "llmCompletionTokens": 37200,
+    "llmCostMicros": 34400
+  },
+  "failures": []
+}

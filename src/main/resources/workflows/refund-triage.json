@@ -1,0 +1,71 @@
+{
+  "name": "refund-triage",
+  "description": "Classifies a customer refund request with an LLM, checks the order in the CRM, pauses for a human when the amount is over INR 250 or the request is high-risk, issues an idempotent refund, and drafts the reply.",
+  "steps": [
+    {
+      "key": "triage",
+      "name": "Classify request with LLM",
+      "type": "llm",
+      "retry": { "maxAttempts": 2, "initialDelayMs": 200, "multiplier": 2.0, "maxDelayMs": 1000 },
+      "llm": {
+        "system": "You are a refund triage classifier. Reply with strict JSON only: {\"intent\":\"refund\",\"decision\":\"approve\",\"risk\":\"low|high\",\"reason\":\"one short sentence\"}. Mark risk high when the customer mentions chargeback, legal action, fraud, or public escalation.",
+        "prompt": "Customer: {{ input.customerName }}\nOrder: {{ input.orderId }}\nRefund amount (INR): {{ input.amount }}\nMessage: {{ input.message }}",
+        "temperature": 0,
+        "maxTokens": 200,
+        "expectJson": true
+      }
+    },
+    {
+      "key": "lookup_order",
+      "name": "Look up order in CRM",
+      "type": "http",
+      "retry": { "maxAttempts": 4, "initialDelayMs": 300, "multiplier": 2.0, "maxDelayMs": 2000 },
+      "http": {
+        "method": "GET",
+        "url": "{{ baseUrl }}/api/demo/crm/orders/{{ input.orderId }}?fault={{ input.fault }}",
+        "headers": { "X-Run-Id": "{{ run.id }}" },
+        "timeoutSeconds": 5
+      }
+    },
+    {
+      "key": "approval",
+      "name": "Human approval",
+      "type": "approval",
+      "when": "input.amount > 250 or steps.triage.output.risk == 'high'",
+      "approval": {
+        "description": "Approve a refund of INR {{ input.amount }} for {{ input.orderId }} ({{ steps.lookup_order.output.item }})? Triage says: {{ steps.triage.output.reason }}",
+        "timeoutSeconds": 3600
+      }
+    },
+    {
+      "key": "issue_refund",
+      "name": "Issue refund",
+      "type": "http",
+      "when": "steps.triage.output.decision == 'approve'",
+      "retry": { "maxAttempts": 4, "initialDelayMs": 300, "multiplier": 2.0, "maxDelayMs": 2000 },
+      "http": {
+        "method": "POST",
+        "url": "{{ baseUrl }}/api/demo/refunds",
+        "headers": {
+          "Content-Type": "application/json",
+          "Idempotency-Key": "{{ run.id }}:issue_refund"
+        },
+        "body": "{\"orderId\":\"{{ input.orderId }}\",\"amount\":{{ input.amount }},\"reason\":\"{{ steps.triage.output.reason }}\"}",
+        "timeoutSeconds": 5
+      }
+    },
+    {
+      "key": "reply",
+      "name": "Draft customer reply",
+      "type": "llm",
+      "when": "steps.triage.output.decision == 'approve'",
+      "retry": { "maxAttempts": 2, "initialDelayMs": 200, "multiplier": 2.0, "maxDelayMs": 1000 },
+      "llm": {
+        "system": "You are a warm, concise customer support agent. Write a 3-sentence email. Do not invent policies or amounts that are not in the facts.",
+        "prompt": "Write the reply to {{ input.customerName }} about order {{ input.orderId }} ({{ steps.lookup_order.output.item }}). Triage reason: {{ steps.triage.output.reason }}. Refund tool result: {{ steps.issue_refund.output }}.",
+        "temperature": 0.2,
+        "maxTokens": 180
+      }
+    }
+  ]
+}

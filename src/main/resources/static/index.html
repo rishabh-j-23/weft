@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>weft — durable execution for AI agents</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230d1117'/><path d='M5 10h22M5 16h22M5 22h22' stroke='%2334d399' stroke-width='2.4'/><path d='M11 6v20M21 6v20' stroke='%2360a5fa' stroke-width='2.4'/></svg>">
+    <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="topbar">
+    <div class="brand">
+        <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+            <rect width="32" height="32" rx="7" fill="#111a24"/>
+            <path d="M5 10h22M5 16h22M5 22h22" stroke="#34d399" stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M11 6v20M21 6v20" stroke="#60a5fa" stroke-width="2.2" stroke-linecap="round"/>
+        </svg>
+        <div>
+            <div class="brand-name">weft</div>
+            <div class="brand-tag">Durable execution for AI agents</div>
+        </div>
+    </div>
+    <div class="stat-strip" id="statStrip" aria-live="polite">
+        <div class="stat"><span class="stat-value" id="statRuns">–</span><span class="stat-label">runs</span></div>
+        <div class="stat"><span class="stat-value ok" id="statSucceeded">–</span><span class="stat-label">succeeded</span></div>
+        <div class="stat"><span class="stat-value warn" id="statWaiting">–</span><span class="stat-label">awaiting approval</span></div>
+        <div class="stat"><span class="stat-value bad" id="statFailed">–</span><span class="stat-label">failed</span></div>
+        <div class="stat"><span class="stat-value" id="statRetries">–</span><span class="stat-label">retries</span></div>
+        <div class="stat"><span class="stat-value" id="statRecoveries">–</span><span class="stat-label">lease recoveries</span></div>
+        <div class="stat"><span class="stat-value" id="statRefunds">–</span><span class="stat-label">refunds issued</span></div>
+    </div>
+    <div class="topbar-right">
+        <button class="ghost-btn" id="apiKeyBtn" title="Set X-API-Key for write requests">API key</button>
+        <a class="ghost-btn" href="/actuator/prometheus" target="_blank" rel="noopener">Metrics</a>
+    </div>
+</header>
+
+<main class="layout">
+    <aside class="sidebar">
+        <section class="panel">
+            <div class="panel-head">
+                <h2>Launch a run</h2>
+                <span class="chip">refund-triage</span>
+            </div>
+            <label class="field-label" for="scenario">Order scenario</label>
+            <div class="scenarios" id="scenarios" role="radiogroup" aria-label="Order scenario"></div>
+
+            <label class="field-label" for="message">Customer message</label>
+            <textarea id="message" rows="4" spellcheck="false"></textarea>
+
+            <label class="checkbox">
+                <input type="checkbox" id="fault">
+                <span>Inject CRM fault <em>— first 2 lookups return 503, then recover</em></span>
+            </label>
+
+            <button class="primary-btn" id="launchBtn">
+                <span class="btn-label">Start workflow</span>
+                <span class="btn-spinner" aria-hidden="true"></span>
+            </button>
+            <p class="hint" id="launchHint">Each submit sends a fresh <code>Idempotency-Key</code>.</p>
+        </section>
+
+        <section class="panel">
+            <div class="panel-head">
+                <h2>Workflow definition</h2>
+                <span class="chip subtle">v<span id="wfVersion">–</span></span>
+            </div>
+            <ol class="wf-steps" id="wfSteps"></ol>
+            <p class="hint">Steps with a <span class="cond">when</span> guard are skipped, and recorded as skipped, when it is false.</p>
+        </section>
+    </aside>
+
+    <section class="runs-column panel">
+        <div class="panel-head">
+            <h2>Runs</h2>
+            <div class="filters" id="filters">
+                <button class="filter active" data-status="">All</button>
+                <button class="filter" data-status="WAITING_APPROVAL">Needs approval</button>
+                <button class="filter" data-status="RUNNING">Running</button>
+                <button class="filter" data-status="SUCCEEDED">Succeeded</button>
+                <button class="filter" data-status="FAILED">Failed</button>
+            </div>
+        </div>
+        <div class="runs-list" id="runsList">
+            <div class="empty">No runs yet. Launch one on the left.</div>
+        </div>
+    </section>
+
+    <section class="detail-column panel" id="detailPanel">
+        <div class="empty tall" id="detailEmpty">
+            <div class="empty-mark">⌁</div>
+            <h3>Select a run</h3>
+            <p>Pick a run to inspect its step timeline, attempts, outputs, and audit trail.</p>
+        </div>
+        <div id="detail" hidden></div>
+    </section>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>

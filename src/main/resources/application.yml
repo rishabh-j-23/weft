@@ -1,0 +1,70 @@
+spring:
+  application:
+    name: weft
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5433}/${DB_NAME:weft}
+    username: ${DB_USER:weft}
+    password: ${DB_PASSWORD:weft}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:16}
+      pool-name: weft-pool
+  flyway:
+    locations: classpath:db/migration
+  jackson:
+    default-property-inclusion: non_null
+    serialization:
+      write-dates-as-timestamps: false
+  threads:
+    virtual:
+      enabled: true
+  lifecycle:
+    timeout-per-shutdown-phase: 25s
+
+server:
+  port: ${SERVER_PORT:8088}
+  shutdown: graceful
+  compression:
+    enabled: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: never
+  metrics:
+    tags:
+      application: weft
+
+weft:
+  api-key: ${WEFT_API_KEY:}
+  # Base URL workflows use to call back into this instance (the demo CRM/refund tools).
+  base-url: ${WEFT_BASE_URL:http://localhost:${server.port:8088}}
+  worker:
+    enabled: ${WEFT_WORKER_ENABLED:true}
+    concurrency: ${WEFT_WORKER_CONCURRENCY:8}
+    poll-interval-ms: ${WEFT_WORKER_POLL_INTERVAL_MS:100}
+    lease-duration-ms: ${WEFT_WORKER_LEASE_DURATION_MS:10000}
+    heartbeat-interval-ms: ${WEFT_WORKER_HEARTBEAT_INTERVAL_MS:2000}
+    reaper-interval-ms: ${WEFT_WORKER_REAPER_INTERVAL_MS:2000}
+  llm:
+    # "mock" needs no API key and is deterministic. Set WEFT_LLM_PROVIDER=openai
+    # (and optionally WEFT_LLM_BASE_URL) to call any OpenAI-compatible provider.
+    provider: ${WEFT_LLM_PROVIDER:mock}
+    base-url: ${WEFT_LLM_BASE_URL:https://api.openai.com/v1}
+    api-key: ${WEFT_LLM_API_KEY:}
+    default-model: ${WEFT_LLM_MODEL:gpt-4o-mini}
+    timeout-seconds: ${WEFT_LLM_TIMEOUT_SECONDS:30}
+    input-usd-per-million-tokens: ${WEFT_LLM_INPUT_USD_PER_M:0.15}
+    output-usd-per-million-tokens: ${WEFT_LLM_OUTPUT_USD_PER_M:0.60}
+
+logging:
+  level:
+    root: INFO
+    dev.weft: INFO
+    org.springframework.jdbc.core: WARN

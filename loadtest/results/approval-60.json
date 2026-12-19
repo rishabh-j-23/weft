@@ -1,0 +1,120 @@
+{
+  "label": "approval-60",
+  "startedAt": "2026-12-19T14:25:50.726Z",
+  "config": {
+    "url": "http://localhost:8088",
+    "runs": 60,
+    "concurrency": 12,
+    "scenario": "approval",
+    "faultRate": 0,
+    "reviewDelayMs": 100,
+    "pollMs": 15,
+    "maxPollMs": 150,
+    "timeoutMs": 120000,
+    "label": "approval-60",
+    "keyPrefix": "load",
+    "out": "loadtest/results/approval-60.json",
+    "apiKey": ""
+  },
+  "wallMs": 2407.93,
+  "wallSeconds": 2.41,
+  "throughputRunsPerSecond": 24.92,
+  "statusCounts": {
+    "SUCCEEDED": 60
+  },
+  "submitLatencyMs": {
+    "n": 60,
+    "min": 13.97,
+    "mean": 37.69,
+    "p50": 24.37,
+    "p90": 84.16,
+    "p95": 86.22,
+    "p99": 87.27,
+    "max": 87.27
+  },
+  "endToEndLatencyMs": {
+    "n": 60,
+    "min": 304.68,
+    "mean": 430.38,
+    "p50": 401.91,
+    "p90": 552.94,
+    "p95": 560.45,
+    "p99": 563.72,
+    "max": 563.72
+  },
+  "approvalWaitMs": {
+    "n": 60,
+    "min": 113.64,
+    "mean": 129.06,
+    "p50": 126.34,
+    "p90": 141.76,
+    "p95": 142.39,
+    "p99": 143.81,
+    "max": 143.81
+  },
+  "stepDurationMs": {
+    "triage": {
+      "n": 60,
+      "min": 0,
+      "mean": 0,
+      "p50": 0,
+      "p90": 0,
+      "p95": 0,
+      "p99": 0,
+      "max": 0
+    },
+    "lookup_order": {
+      "n": 60,
+      "min": 21,
+      "mean": 29.23,
+      "p50": 29,
+      "p90": 35,
+      "p95": 35,
+      "p99": 36,
+      "max": 36
+    },
+    "approval": {
+      "n": 60,
+      "min": 129,
+      "mean": 163.98,
+      "p50": 162,
+      "p90": 188,
+      "p95": 197,
+      "p99": 208,
+      "max": 208
+    },
+    "issue_refund": {
+      "n": 60,
+      "min": 24,
+      "mean": 34.37,
+      "p50": 34,
+      "p90": 41,
+      "p95": 42,
+      "p99": 43,
+      "max": 43
+    },
+    "reply": {
+      "n": 60,
+      "min": 0,
+      "mean": 0,
+      "p50": 0,
+      "p90": 0,
+      "p95": 0,
+      "p99": 0,
+      "max": 0
+    }
+  },
+  "observedRetryEvents": 0,
+  "observedLeaseExpiredEvents": 0,
+  "approvalStepsSkipped": 0,
+  "serverStatsDelta": {
+    "runs": 60,
+    "retries": 0,
+    "leaseRecoveries": 0,
+    "refunds": 60,
+    "llmPromptTokens": 12660,
+    "llmCompletionTokens": 5760,
+    "llmCostMicros": 5340
+  },
+  "failures": []
+}

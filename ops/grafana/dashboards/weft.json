@@ -1,0 +1,235 @@
+{
+  "uid": "weft-overview",
+  "title": "weft — durable agent runtime",
+  "description": "Run outcomes, step attempt latency, retries, lease recoveries, approvals, and LLM usage. Every panel queries metrics emitted by WeftMetrics.",
+  "tags": ["weft", "agents", "durable-execution"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "editable": true,
+  "graphTooltip": 0,
+  "annotations": { "list": [] },
+  "links": [],
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Runs",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Runs submitted",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 5, "w": 4, "x": 0, "y": 1 },
+      "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] } }, "overrides": [] },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+      "targets": [{ "refId": "A", "expr": "sum(weft_runs_submitted_total)", "legendFormat": "submitted" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Runs succeeded",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 5, "w": 4, "x": 4, "y": 1 },
+      "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "fixed", "fixedColor": "green" } }, "overrides": [] },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+      "targets": [{ "refId": "A", "expr": "sum(weft_runs_finished_total{status=\"SUCCEEDED\"})", "legendFormat": "succeeded" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Runs failed",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 5, "w": 4, "x": 8, "y": 1 },
+      "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "fixed", "fixedColor": "red" } }, "overrides": [] },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+      "targets": [{ "refId": "A", "expr": "sum(weft_runs_finished_total{status=\"FAILED\"})", "legendFormat": "failed" }]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Approvals pending",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 5, "w": 4, "x": 12, "y": 1 },
+      "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "fixed", "fixedColor": "yellow" } }, "overrides": [] },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+      "targets": [{ "refId": "A", "expr": "sum(weft_approvals_pending)", "legendFormat": "pending" }]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Stale worker results rejected",
+      "description": "Late completions from a worker whose lease was already taken over. Fencing worked.",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 5, "w": 4, "x": 16, "y": 1 },
+      "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "fixed", "fixedColor": "orange" } }, "overrides": [] },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+      "targets": [{ "refId": "A", "expr": "sum(weft_steps_stale_completions_total)", "legendFormat": "stale" }]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Lease-expiry recoveries",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 5, "w": 4, "x": 20, "y": 1 },
+      "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "fixed", "fixedColor": "orange" } }, "overrides": [] },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+      "targets": [{ "refId": "A", "expr": "sum(weft_steps_attempts_total{outcome=\"lease_expired\"})", "legendFormat": "recovered" }]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Run outcomes / interval",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "bars", "fillOpacity": 45, "stacking": { "mode": "normal" } } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi" } },
+      "targets": [{ "refId": "A", "expr": "sum by (status) (increase(weft_runs_finished_total[$__rate_interval]))", "legendFormat": "{{status}}" }]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Step attempts by outcome / interval",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "bars", "fillOpacity": 45, "stacking": { "mode": "normal" } } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi" } },
+      "targets": [{ "refId": "A", "expr": "sum by (outcome) (increase(weft_steps_attempts_total[$__rate_interval]))", "legendFormat": "{{outcome}}" }]
+    },
+    {
+      "id": 12,
+      "type": "row",
+      "title": "Steps, retries, latency",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 },
+      "panels": []
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Step attempts by type / interval",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 15 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "line", "fillOpacity": 12 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi" } },
+      "targets": [{ "refId": "A", "expr": "sum by (type) (increase(weft_steps_attempts_total[$__rate_interval]))", "legendFormat": "{{type}}" }]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Retries by reason / interval",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 15 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "bars", "fillOpacity": 45 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi" } },
+      "targets": [{ "refId": "A", "expr": "sum by (reason) (increase(weft_steps_retries_total[$__rate_interval]))", "legendFormat": "{{reason}}" }]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Skipped steps by type / interval",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 15 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "bars", "fillOpacity": 45 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi" } },
+      "targets": [{ "refId": "A", "expr": "sum by (type) (increase(weft_steps_skipped_total[$__rate_interval]))", "legendFormat": "{{type}}" }]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Step attempt latency — p50 / p95 / p99 by type",
+      "description": "weft_step_duration_seconds histogram; recorded once per attempt outcome (SUCCEEDED or FAILED).",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 23 },
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 0 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["lastNotNull"] }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le, type) (rate(weft_step_duration_seconds_bucket[$__rate_interval])))", "legendFormat": "p50 {{type}}" },
+        { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le, type) (rate(weft_step_duration_seconds_bucket[$__rate_interval])))", "legendFormat": "p95 {{type}}" },
+        { "refId": "C", "expr": "histogram_quantile(0.99, sum by (le, type) (rate(weft_step_duration_seconds_bucket[$__rate_interval])))", "legendFormat": "p99 {{type}}" }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Approval wait — p50 / p95 (decided only)",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 23 },
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "drawStyle": "line", "fillOpacity": 0 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["lastNotNull"] }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le, decision) (rate(weft_approval_wait_seconds_bucket[$__rate_interval])))", "legendFormat": "p50 {{decision}}" },
+        { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le, decision) (rate(weft_approval_wait_seconds_bucket[$__rate_interval])))", "legendFormat": "p95 {{decision}}" }
+      ]
+    },
+    {
+      "id": 18,
+      "type": "row",
+      "title": "LLM usage, HTTP surface, connection pool",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 32 },
+      "panels": []
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "LLM tokens / s by kind",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 33 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "line", "fillOpacity": 12 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi" } },
+      "targets": [{ "refId": "A", "expr": "sum by (kind) (rate(weft_llm_tokens_total[$__rate_interval]))", "legendFormat": "{{kind}}" }]
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "Estimated LLM cost (USD) / s",
+      "description": "Derived from token counts and the configured per-million prices. With the default mock provider this is a list-price estimate, not a bill.",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 33 },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "custom": { "drawStyle": "line", "fillOpacity": 12 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi" } },
+      "targets": [{ "refId": "A", "expr": "sum(rate(weft_llm_cost_micros_total[$__rate_interval])) / 1000000", "legendFormat": "est. USD/s" }]
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "HTTP API request rate by route / interval",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 33 },
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "drawStyle": "line", "fillOpacity": 10 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi" } },
+      "targets": [{ "refId": "A", "expr": "sum by (uri) (rate(http_server_requests_seconds_count{application=\"weft\", uri=~\"/api/.*\"}[$__rate_interval]))", "legendFormat": "{{uri}}" }]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "PostgreSQL pool connections",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 41 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "line", "fillOpacity": 12 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "refId": "A", "expr": "hikaricp_connections_active{pool=\"weft-pool\"}", "legendFormat": "active" },
+        { "refId": "B", "expr": "hikaricp_connections_pending{pool=\"weft-pool\"}", "legendFormat": "pending" },
+        { "refId": "C", "expr": "hikaricp_connections_idle{pool=\"weft-pool\"}", "legendFormat": "idle" }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "JVM heap used",
+      "datasource": { "type": "prometheus", "uid": "weft-prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 41 },
+      "fieldConfig": { "defaults": { "unit": "bytes", "custom": { "drawStyle": "line", "fillOpacity": 15 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi" } },
+      "targets": [{ "refId": "A", "expr": "sum by (id) (jvm_memory_used_bytes{area=\"heap\"})", "legendFormat": "{{id}}" }]
+    }
+  ]
+}
