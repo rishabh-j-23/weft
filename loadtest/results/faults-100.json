@@ -1,6 +1,6 @@
 {
   "label": "faults-100",
-  "startedAt": "2026-12-19T17:04:00.194Z",
+  "startedAt": "2026-12-19T18:34:13.657Z",
   "config": {
     "url": "http://localhost:8088",
     "runs": 100,
@@ -16,31 +16,31 @@
     "out": "loadtest/results/faults-100.json",
     "apiKey": ""
   },
-  "wallMs": 5900.67,
-  "wallSeconds": 5.9,
-  "throughputRunsPerSecond": 16.95,
+  "wallMs": 6260.52,
+  "wallSeconds": 6.26,
+  "throughputRunsPerSecond": 15.97,
   "statusCounts": {
     "SUCCEEDED": 100
   },
   "submitLatencyMs": {
     "n": 100,
-    "min": 7.05,
-    "mean": 27.3,
-    "p50": 16.15,
-    "p90": 71.31,
-    "p95": 74.58,
-    "p99": 76.59,
-    "max": 76.89
+    "min": 7.31,
+    "mean": 40.03,
+    "p50": 34.83,
+    "p90": 79.85,
+    "p95": 83.13,
+    "p99": 84.01,
+    "max": 85.27
   },
   "endToEndLatencyMs": {
     "n": 100,
-    "min": 940.97,
-    "mean": 1183.99,
-    "p50": 1199.15,
-    "p90": 1300.19,
-    "p95": 1353.81,
-    "p99": 1366.06,
-    "max": 1371.23
+    "min": 952.55,
+    "mean": 1259.51,
+    "p50": 1254.33,
+    "p90": 1441.52,
+    "p95": 1517.73,
+    "p99": 1592.11,
+    "max": 1660.35
   },
   "approvalWaitMs": {
     "n": 0
@@ -59,25 +59,25 @@
     "lookup_order": {
       "n": 100,
       "min": 21,
-      "mean": 22.05,
-      "p50": 22,
-      "p90": 23,
-      "p95": 23,
-      "p99": 26,
-      "max": 27
+      "mean": 24.34,
+      "p50": 24,
+      "p90": 27,
+      "p95": 30,
+      "p99": 34,
+      "max": 36
     },
     "approval": {
       "n": 0
     },
     "issue_refund": {
       "n": 100,
-      "min": 23,
-      "mean": 25.93,
-      "p50": 25,
-      "p90": 30,
-      "p95": 32,
-      "p99": 37,
-      "max": 37
+      "min": 24,
+      "mean": 31,
+      "p50": 28,
+      "p90": 43,
+      "p95": 47,
+      "p99": 57,
+      "max": 64
     },
     "reply": {
       "n": 100,

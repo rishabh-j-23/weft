@@ -1,6 +1,6 @@
 {
   "label": "baseline-400b",
-  "startedAt": "2026-12-19T17:03:54.121Z",
+  "startedAt": "2026-12-19T18:34:07.195Z",
   "config": {
     "url": "http://localhost:8088",
     "runs": 400,
@@ -16,31 +16,31 @@
     "out": "loadtest/results/baseline-400b.json",
     "apiKey": ""
   },
-  "wallMs": 4925.22,
-  "wallSeconds": 4.93,
-  "throughputRunsPerSecond": 81.21,
+  "wallMs": 6636.79,
+  "wallSeconds": 6.64,
+  "throughputRunsPerSecond": 60.27,
   "statusCounts": {
     "SUCCEEDED": 400
   },
   "submitLatencyMs": {
     "n": 400,
-    "min": 16.31,
-    "mean": 40.77,
-    "p50": 35.8,
-    "p90": 63.05,
-    "p95": 79.98,
-    "p99": 106.72,
-    "max": 112.07
+    "min": 20.64,
+    "mean": 52.72,
+    "p50": 47.79,
+    "p90": 78.1,
+    "p95": 96.76,
+    "p99": 141.61,
+    "max": 246.16
   },
   "endToEndLatencyMs": {
     "n": 400,
-    "min": 176.29,
-    "mean": 346.17,
-    "p50": 349.43,
-    "p90": 402.81,
-    "p95": 422.6,
-    "p99": 457,
-    "max": 523.79
+    "min": 198.37,
+    "mean": 469.68,
+    "p50": 447.24,
+    "p90": 592.06,
+    "p95": 643.74,
+    "p99": 730.2,
+    "max": 788.45
   },
   "approvalWaitMs": {
     "n": 0
@@ -49,35 +49,35 @@
     "triage": {
       "n": 400,
       "min": 0,
-      "mean": 0,
+      "mean": 0.02,
       "p50": 0,
       "p90": 0,
       "p95": 0,
       "p99": 0,
-      "max": 1
+      "max": 5
     },
     "lookup_order": {
       "n": 400,
-      "min": 22,
-      "mean": 26.78,
-      "p50": 26,
-      "p90": 31,
-      "p95": 33,
-      "p99": 39,
-      "max": 46
+      "min": 23,
+      "mean": 31.58,
+      "p50": 30,
+      "p90": 38,
+      "p95": 42,
+      "p99": 49,
+      "max": 62
     },
     "approval": {
       "n": 0
     },
     "issue_refund": {
       "n": 400,
-      "min": 26,
-      "mean": 39.1,
-      "p50": 38,
-      "p90": 47,
-      "p95": 55,
-      "p99": 67,
-      "max": 73
+      "min": 28,
+      "mean": 51.32,
+      "p50": 49,
+      "p90": 68,
+      "p95": 75,
+      "p99": 88,
+      "max": 110
     },
     "reply": {
       "n": 400,

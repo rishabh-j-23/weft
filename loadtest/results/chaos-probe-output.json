@@ -1,25 +1,25 @@
 {
-  "runId": "e37a04e8-815b-4e60-95e6-3ae9db84bdaa",
+  "runId": "b584cd95-f7dd-411c-8e34-46345d20dd4a",
   "status": "SUCCEEDED",
   "error": null,
-  "elapsedMs": 20598,
+  "elapsedMs": 19310,
   "steps": [
     {
       "key": "slow_lookup",
       "status": "SUCCEEDED",
       "attempt": 2,
-      "durationMs": 9095,
+      "durationMs": 9071,
       "attempts": [
         {
           "attempt": 1,
           "status": "LEASE_EXPIRED",
-          "durationMs": 11210,
+          "durationMs": 10003,
           "error": "Worker lease expired"
         },
         {
           "attempt": 2,
           "status": "SUCCEEDED",
-          "durationMs": 9105,
+          "durationMs": 9083,
           "error": null
         }
       ],
@@ -42,7 +42,7 @@
         {
           "attempt": 1,
           "status": "SUCCEEDED",
-          "durationMs": 5,
+          "durationMs": 6,
           "error": null
         }
       ],
@@ -75,7 +75,7 @@
       "type": "step.lease_expired",
       "payload": {
         "step": "slow_lookup",
-        "worker": "worker-11f19c0f",
+        "worker": "worker-00cc53f2",
         "attempt": 1
       }
     },
@@ -97,7 +97,7 @@
         "step": "slow_lookup",
         "index": 0,
         "attempt": 2,
-        "durationMs": 9095
+        "durationMs": 9071
       }
     },
     {

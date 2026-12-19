@@ -1,6 +1,6 @@
 {
   "label": "baseline-200b",
-  "startedAt": "2026-12-19T17:03:43.517Z",
+  "startedAt": "2026-12-19T18:33:51.942Z",
   "config": {
     "url": "http://localhost:8088",
     "runs": 200,
@@ -16,31 +16,31 @@
     "out": "loadtest/results/baseline-200b.json",
     "apiKey": ""
   },
-  "wallMs": 3026.56,
-  "wallSeconds": 3.03,
-  "throughputRunsPerSecond": 66.08,
+  "wallMs": 3764.67,
+  "wallSeconds": 3.76,
+  "throughputRunsPerSecond": 53.13,
   "statusCounts": {
     "SUCCEEDED": 200
   },
   "submitLatencyMs": {
     "n": 200,
-    "min": 20.55,
-    "mean": 70.07,
-    "p50": 42.63,
-    "p90": 213.86,
-    "p95": 252.23,
-    "p99": 255.66,
-    "max": 257.1
+    "min": 20.27,
+    "mean": 67.61,
+    "p50": 59.4,
+    "p90": 114.64,
+    "p95": 130.61,
+    "p99": 155.6,
+    "max": 158.77
   },
   "endToEndLatencyMs": {
     "n": 200,
-    "min": 118.57,
-    "mean": 399.02,
-    "p50": 375.15,
-    "p90": 522.55,
-    "p95": 546.41,
-    "p99": 613.57,
-    "max": 627.61
+    "min": 203.81,
+    "mean": 518.64,
+    "p50": 498.15,
+    "p90": 692.87,
+    "p95": 740.08,
+    "p99": 774.99,
+    "max": 850.48
   },
   "approvalWaitMs": {
     "n": 0
@@ -49,45 +49,45 @@
     "triage": {
       "n": 200,
       "min": 0,
-      "mean": 0.01,
+      "mean": 0.07,
       "p50": 0,
       "p90": 0,
       "p95": 0,
-      "p99": 0,
-      "max": 1
+      "p99": 1,
+      "max": 7
     },
     "lookup_order": {
       "n": 200,
-      "min": 23,
-      "mean": 33.74,
-      "p50": 33,
-      "p90": 43,
-      "p95": 47,
-      "p99": 49,
-      "max": 57
+      "min": 25,
+      "mean": 41.91,
+      "p50": 40,
+      "p90": 55,
+      "p95": 64,
+      "p99": 81,
+      "max": 96
     },
     "approval": {
       "n": 0
     },
     "issue_refund": {
       "n": 200,
-      "min": 28,
-      "mean": 45.92,
-      "p50": 46,
-      "p90": 57,
-      "p95": 63,
-      "p99": 68,
-      "max": 88
+      "min": 27,
+      "mean": 58.27,
+      "p50": 56,
+      "p90": 77,
+      "p95": 82,
+      "p99": 112,
+      "max": 120
     },
     "reply": {
       "n": 200,
       "min": 0,
-      "mean": 0.01,
+      "mean": 0.12,
       "p50": 0,
       "p90": 0,
       "p95": 0,
-      "p99": 0,
-      "max": 2
+      "p99": 4,
+      "max": 7
     }
   },
   "observedRetryEvents": 0,

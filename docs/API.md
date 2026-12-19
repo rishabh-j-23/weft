@@ -7,7 +7,8 @@ Base URL in local development: `http://localhost:8088`. All request and response
 
 `weft-spring-boot-starter` brings in `weft-core`, Spring Web, Spring AOP, validation, Flyway (PostgreSQL dialect),
 PostgreSQL JDBC, and Micrometer. It does **not** bring actuator or a Prometheus registry; add those if you want
-`/actuator/prometheus` like the demo does.
+`/actuator/prometheus` like the demo does. `weft-spring-security-starter` is an optional module that adds Spring
+Security (HTTP Basic or OAuth2 resource server) and a `PrincipalResolver`; it depends on the web starter.
 
 ```xml
 <dependency>
@@ -15,10 +16,18 @@ PostgreSQL JDBC, and Micrometer. It does **not** bring actuator or a Prometheus 
     <artifactId>weft-spring-boot-starter</artifactId>
     <version>1.0.0</version>
 </dependency>
+<!-- optional: HTTP API security + authenticated principals for approval roles -->
+<dependency>
+    <groupId>dev.weft</groupId>
+    <artifactId>weft-spring-security-starter</artifactId>
+    <version>1.0.0</version>
+</dependency>
 ```
 
-(The modules are installed to your local Maven repository with `./mvnw -DskipTests install`; they are not on Maven
-Central.)
+The modules are published to GitHub Packages by the `Publish packages` workflow on `v*` tags and can be installed
+locally with `./mvnw -DskipTests install`; they are not on Maven Central. A plain Boot app with no actuator has no
+`MeterRegistry` bean: the starter falls back to an in-process `SimpleMeterRegistry` so it still starts, and uses
+your/actuator's registry whenever one exists.
 
 ### Workflows — Java DSL
 
@@ -38,7 +47,10 @@ Workflow refundTriage() {
             .step("lookup_order", s -> s.retry(4, 300, 2.0, 2000).tool("lookup_order"))
             .step("approval", s -> s
                     .when("input.amount > 250 or steps.triage.output.risk == 'high'")
-                    .approval("Approve refund of INR {{ input.amount }}?", 3600))
+                    .approval("Approve refund of INR {{ input.amount }}?", 3600)
+                    .approvers("REVIEWER", "FINANCE")
+                    .requiredApprovals(2)
+                    .separationOfDuties(true))
             .step("issue_refund", s -> s.when("steps.triage.output.decision == 'approve'")
                     .retry(4, 300, 2.0, 2000).tool("issue_refund"))
             .step("reply", s -> s.when("steps.triage.output.decision == 'approve'")
@@ -57,11 +69,60 @@ Workflow refundTriage() {
 | `.retry(RetryPolicy)` / `.retry(maxAttempts, initialDelayMs, multiplier, maxDelayMs)` | Retry policy; omit for a single attempt |
 | `.llm(LlmConfig)`, `.llm(system, prompt)`, `.llm(model, system, prompt, temperature, maxTokens, expectJson)`, `.llmJson(system, prompt)` | `llm` step; `llmJson` sets `expectJson=true`, temperature 0, 512 max tokens |
 | `.http(HttpConfig)`, `.http(method, url)`, `.http(method, url, headers, body, timeoutSeconds)` | Declarative `http` step |
-| `.approval(ApprovalConfig)`, `.approval(description)`, `.approval(description, timeoutSeconds)` | Human approval step |
+| `.approval(ApprovalConfig)`, `.approval(description)`, `.approval(description, timeoutSeconds)` | Human approval step (single approver, no role restriction by default) |
+| `.approvers(String...)` | Roles eligible to decide an approval step (any one of them); empty = any authenticated approver |
+| `.requiredApprovals(int)` | Distinct approving principals needed before the step succeeds (default 1; 1–10) |
+| `.separationOfDuties(boolean)` | When true, the run's creator cannot decide this step; a run without a recorded creator cannot be decided |
 | `.tool(toolName)` / `.tool(ToolConfig)` | `tool` step referencing a registered handler |
 
 `Workflow.Builder` also accepts a pre-built `StepBuilder` via `.step(StepBuilder)`. Steps run strictly in the order
 they were added.
+
+### Approval authorization
+
+Approval policy lives on the step's `ApprovalConfig` and is snapshotted with the workflow definition. `weft-core`
+models the caller as `dev.weft.auth.Principal(String subject, Set<String> roles)`. Roles are normalised to trimmed
+upper-case names with a leading `ROLE_` removed (`request` is case-insensitive, `hasRole`/`hasAnyRole` compare the
+normalised form). Weft **never stores users or passwords** — authentication belongs to the host application.
+
+| Field | Default | Rule |
+|---|---|---|
+| `approverRoles` | empty | If non-empty, the deciding principal must hold at least one listed role; each role matches `[A-Za-z][A-Za-z0-9_-]{0,47}`, at most 10, no duplicates ignoring case. |
+| `requiredApprovals` | 1 | 1–10 distinct approving subjects needed to finalize the step. |
+| `separationOfDuties` | false | If true, `principal.subject` must differ (case-insensitive) from `runs.created_by`; if `created_by` is null the decision fails closed (`403 SOD_UNVERIFIABLE`). |
+
+Decision semantics (inside `ApprovalService.decide`, all under the `step_runs` → `runs` row locks):
+
+1. Validate the decision (`approve`/`reject`), comment (≤ 500 chars); validate the principal exists.
+2. Lock the step and run, require `WAITING_APPROVAL` for both, load the snapshotted `ApprovalConfig`.
+3. **Eligibility:** roles check → `403 ROLE_REQUIRED`; separation of duties → `403 SELF_APPROVAL_FORBIDDEN` or
+   `403 SOD_UNVERIFIABLE` if the run has no creator. Nothing is recorded on a denied decision.
+4. **Duplicate votes:** the same principal repeating the same decision is an idempotent no-op (200, no new row or
+   event); the same principal with the opposite decision gets `409 ALREADY_DECIDED`.
+5. Insert a row in `approval_decisions(step_run_id, subject, roles, decision, comment, decided_at)` with
+   `UNIQUE(step_run_id, subject)` and the principal's roles at decision time.
+6. **Reject** from any eligible principal vetoes immediately: attempt `REJECTED`, step/run `FAILED`, output
+   `{approved:false, decidedBy, comment?, decidedAt, requiredApprovals, approvers:[prior approvers]}`, events
+   `approval.rejected` + `run.failed`.
+7. **Approve:** count distinct approving rows. If fewer than `requiredApprovals`, the step/run stay
+   `WAITING_APPROVAL`, the attempt stays `WAITING`, and `approval.vote_recorded` is appended; the controller responds
+   `200` with the updated run showing the partial `approvalDecisions`. Once the count is reached, the attempt is
+   closed `APPROVED`, the step succeeds with output
+   `{approved:true, decidedBy:<final approver>, comment?, decidedAt, requiredApprovals, approvers:[...]}`, the event
+   `approval.approved` is appended, and the next step is queued in the same transaction.
+8. Approval deadlines are unchanged: if the quorum is not reached before `approval.timeoutSeconds`, the reaper
+   fails the run (`approval.expired`); already recorded votes remain as audit rows.
+
+Sequential multi-level approvals (e.g. manager, then finance) are separate approval steps in the workflow, each
+with its own roles/policy; a single step with `requiredApprovals > 1` is a quorum of distinct principals. There is
+no per-role quota within one step (use sequential steps for that). `withStepOutput`/progress counters are visible
+in the step view (`approvalsRequired`, `approverRoles`, `approvalDecisions[]` — see the RunDetail section).
+
+When no security integration is configured (starter web API without the security module), the default
+`PrincipalResolver` returns `null`; the controller then treats the request body's `decidedBy` (default
+`reviewer`) as an unverified subject with **no roles**. Legacy single-approver steps with no role restriction and
+SoD off keep working; role-restricted or SoD steps fail closed over unsecured HTTP. Direct service callers use
+`approvalService.decide(runId, stepId, principal, request)`.
 
 ### Tools — `@AgentTool` + Spring AOP
 
@@ -136,9 +197,10 @@ work.
 
 | Auto-configuration | Condition | Beans |
 |---|---|---|
-| `WeftAutoConfiguration` (`before = TaskSchedulingAutoConfiguration`) | `@ConditionalOnClass({JdbcClient, PlatformTransactionManager, MeterRegistry})`, `weft.enabled=true` (missing = true); `@EnableConfigurationProperties(WeftProperties)`, `@EnableScheduling` | `Clock`; `stepExecutor` (virtual threads, `@Bean(name="stepExecutor", destroyMethod="close")`); `HttpClient`; `taskScheduler`; `JsonCodec`; `Expressions`; `ToolRegistry`; `ToolExecutor`; `AgentToolScanner`; `WorkflowStore`; `WorkflowValidator`; `WorkflowService`; `WorkflowRegistrar`; `RunStore`; `StepStore`; `AttemptStore`; `EventStore`; `RunViewFactory`; `WeftMetrics`; `Advancer`; `StepLifecycleService`; `RunService`; `ApprovalService`; `LlmPricing`; `MockLlmProvider` or `OpenAiCompatibleLlmProvider`; `LlmExecutor`; `HttpExecutor`; `WorkerLoop` |
-| `WeftWebAutoConfiguration` (`after = WeftAutoConfiguration`) | servlet web app, `DispatcherServlet` + `JdbcClient` on classpath, `RunService` bean present, `weft.http.enabled=true` (missing = true) | `RunController`, `WorkflowController`, `StatsController`, `ApiExceptionHandler`, `RequestIdFilter`, `WeftWebConfig` |
-| `WeftAopAutoConfiguration` (`after = WeftAutoConfiguration`) | `Aspect`, `@EnableAspectJAutoProxy`, `MeterRegistry` on classpath, `ToolRegistry` bean present, `weft.aop.enabled=true` (missing = true) | `@EnableAspectJAutoProxy(proxyTargetClass = true)` + `AgentToolAspect` |
+| `WeftAutoConfiguration` (`before = TaskSchedulingAutoConfiguration`) | `@ConditionalOnClass({JdbcClient, PlatformTransactionManager, MeterRegistry})`, `weft.enabled=true` (missing = true); `@EnableConfigurationProperties(WeftProperties)`, `@EnableScheduling` | `Clock`; `stepExecutor` (virtual threads, `@Bean(name="stepExecutor", destroyMethod="close")`); `HttpClient`; `taskScheduler`; `JsonCodec`; `Expressions`; `ToolRegistry`; `ToolExecutor`; `AgentToolScanner`; `WorkflowStore`; `WorkflowValidator`; `WorkflowService`; `WorkflowRegistrar`; `RunStore`; `StepStore`; `AttemptStore`; `EventStore`; `ApprovalDecisionStore`; `RunViewFactory`; `WeftMetrics`; `Advancer`; `StepLifecycleService`; `RunService`; `ApprovalService`; `LlmPricing`; `MockLlmProvider` or `OpenAiCompatibleLlmProvider`; `LlmExecutor`; `HttpExecutor`; `WorkerLoop`. `WeftMetrics` takes `ObjectProvider<MeterRegistry>` and falls back to an in-process `SimpleMeterRegistry` when the app has no registry bean. |
+| `WeftSecurityAutoConfiguration` (`weft-spring-security-starter`; `after = WeftAutoConfiguration`, `before = {WeftWebAutoConfiguration, SecurityAutoConfiguration}`) | servlet web app; `SecurityFilterChain` + `HttpSecurity` on classpath; `RunService` bean present; `weft.security.enabled=true` (missing = true) | `SecurityContextPrincipalResolver` (a `PrincipalResolver`), `SecurityFilterChain` (stateless, CSRF off, JSON 401/403, endpoint role rules, `httpBasic` in `mode=basic` or `oauth2ResourceServer().jwt(...)` in `mode=jwt`); backs off if the app defines its own chain/resolver |
+| `WeftWebAutoConfiguration` (`after = WeftAutoConfiguration`) | servlet web app, `DispatcherServlet` + `JdbcClient` on classpath, `RunService` bean present, `weft.http.enabled=true` (missing = true) | `PrincipalResolver` default (returns null — unsecured mode), `RunController`, `WorkflowController`, `StatsController`, `ApiExceptionHandler`, `RequestIdFilter`, `WeftWebConfig` |
+| `WeftAopAutoConfiguration` (`after = WeftAutoConfiguration`) | `Aspect`, `@EnableAspectJAutoProxy`, `MeterRegistry` on classpath, `ToolRegistry` bean present, `weft.aop.enabled=true` (missing = true) | `@EnableAspectJAutoProxy(proxyTargetClass = true)` + `AgentToolAspect` (uses the registry, or a fallback `SimpleMeterRegistry` when none exists) |
 
 LLM provider selection in `WeftAutoConfiguration`:
 
@@ -177,8 +239,10 @@ the same MDC fields.
 }
 ```
 
-Unauthorized write attempts (see [Auth](#auth)) return `401` with a shorter body:
-`{"error":{"code":"UNAUTHORIZED","message":"A valid API key is required for this request."}}`.
+Unauthorized requests return `401` with the same envelope: `error.code = UNAUTHORIZED` (the security starter's
+JSON entry point) or `{"error":{"code":"UNAUTHORIZED","message":"A valid API key is required for this request."}}`
+(legacy API-key interceptor). Authenticated-but-forbidden requests return `403` with `error.code = FORBIDDEN`
+(URL role gate) or a more specific approval-policy code from the list below.
 
 **Error codes**
 
@@ -190,26 +254,71 @@ Unauthorized write attempts (see [Auth](#auth)) return `401` with a shorter body
 | 400 | `INVALID_STATUS` | `GET /api/runs?status=…` is not one of the run statuses |
 | 400 | `INVALID_IDEMPOTENCY_KEY` | `Idempotency-Key` longer than 200 characters |
 | 400 | `INPUT_TOO_LARGE` | Run input JSON exceeds 64 KiB |
-| 400 | `INVALID_DECISION` | `decision` is not `approve`/`reject`, or `decidedBy` > 80 / `comment` > 500 chars |
+| 400 | `INVALID_DECISION` | `decision` is not `approve`/`reject`, `comment` > 500 chars, or legacy `decidedBy` > 80 chars |
+| 400 | `INVALID_PRINCIPAL` | Missing/blank principal on a decision, or `createdBy` > 200 chars |
 | 400 | `IDEMPOTENCY_KEY_REQUIRED`, `INVALID_REFUND` | Demo refund endpoint misuse |
-| 401 | `UNAUTHORIZED` | Write request without the configured API key |
+| 401 | `UNAUTHORIZED` | Missing/invalid HTTP Basic or bearer credentials (security starter), or missing API key in legacy API-key mode |
+| 403 | `FORBIDDEN` | Authenticated but the URL role gate refused (e.g. a FINANCE user calling `POST /api/runs`, or a RUNNER registering a workflow) |
+| 403 | `ROLE_REQUIRED` | Decision made by a principal without a role listed in the approval step's `approverRoles` |
+| 403 | `SELF_APPROVAL_FORBIDDEN` | Decision by the run's creator on a step with `separationOfDuties=true` |
+| 403 | `SOD_UNVERIFIABLE` | `separationOfDuties=true` but the run has no recorded `created_by` |
 | 404 | `WORKFLOW_NOT_FOUND`, `RUN_NOT_FOUND`, `STEP_NOT_FOUND`, `ORDER_NOT_FOUND`, `NOT_FOUND` | Unknown resource / route |
 | 409 | `IDEMPOTENCY_KEY_REUSED` | Same `Idempotency-Key`, different workflow or input |
 | 409 | `NOT_AN_APPROVAL_STEP`, `APPROVAL_NOT_PENDING`, `RUN_NOT_WAITING` | Decision sent for a step/run that is not parked at approval |
+| 409 | `ALREADY_DECIDED` | The same principal already voted the opposite way on this approval step |
 | 422 | `REFUND_AMOUNT_INVALID` | Demo refund amount ≤ 0 or greater than the order amount |
-| 500 | `INTERNAL_ERROR` | Unexpected server error (stack trace is logged, not returned) |
+| 500 | `INTERNAL_ERROR` | Unexpected server error (stack trace is logged; not returned; security-layer failures never include stack traces) |
 | 503 | `UPSTREAM_TIMEOUT`, `INTERRUPTED` | Demo CRM's simulated transient fault / interrupted simulated delay |
 
-`ApiException` in `weft-core` stores the status as an `int` (helpers `badRequest`, `notFound`, `conflict`,
-`unprocessable`, `serviceUnavailable`) so the core has no `spring-web` dependency; `ApiExceptionHandler` maps it to
-the HTTP status and envelope.
+`ApiException` in `weft-core` stores the status as an `int` (helpers `badRequest`, `forbidden`, `notFound`,
+`conflict`, `unprocessable`, `serviceUnavailable`) so the core has no `spring-web` dependency;
+`ApiExceptionHandler` maps it to the HTTP status and envelope.
 
 ### Auth
 
-By default the API is open (it is a local demo). Set `WEFT_API_KEY` (`weft.api-key`) to require a key on every
-non-GET `/api/**` request. `GET`, `HEAD`, `OPTIONS`, static assets and actuator stay open. Send the key as
-`X-API-Key: <key>` or `Authorization: Bearer <key>`. Comparison is constant-time. This is deliberately a single
-shared key, not a user system — see the README's limitations.
+Two alternatives are supported; pick one.
+
+**Spring Security starter (demo default).** Add `weft-spring-security-starter` and configure authentication.
+`WeftSecurityAutoConfiguration` builds a stateless `SecurityFilterChain` (CSRF disabled, no sessions,
+`PrincipalResolver` from the `Authentication`) with this endpoint policy:
+
+| Request | Rule |
+|---|---|
+| `/`, `/index.html`, `/app.js`, `/styles.css`, `/favicon.ico`, `/error` | public (dashboard assets) |
+| `/actuator/health`, `/actuator/health/**`, `/actuator/info` | public |
+| `/api/demo/**` | public — the demo's stand-in CRM/refunds services are called by Java tools without user context; put real upstream services behind their own service auth |
+| `POST /api/workflows` | `ROLE_ADMIN` (`weft.security.admin-role`) |
+| `POST /api/runs` | `ROLE_RUNNER` or `ROLE_ADMIN` (`weft.security.runner-role`) |
+| other `/api/**` (run reads, stats, decisions, workflow reads) | any authenticated principal; approval decisions additionally enforce the step's roles and SoD inside `ApprovalService` |
+| other `/actuator/**` (including `/actuator/prometheus`) | `ROLE_ADMIN` |
+| anything else | authenticated |
+
+Modes (`weft.security.mode`):
+
+- `basic` (default, used by the demo): HTTP Basic against the application's `UserDetailsService` /
+  `AuthenticationManager`. Unauthenticated/invalid requests get `401` + `WWW-Authenticate: Basic realm="weft"`;
+  URL role failures get `403`. Both use the JSON envelope with `requestId`.
+- `jwt`: OAuth2 resource server. A `JwtDecoder` comes from Spring Boot's
+  `spring.security.oauth2.resourceserver.jwt.issuer-uri` / `jwk-set-uri` configuration. `WeftJwtAuthenticationConverter`
+  maps `roles`, `groups`, `role`, `scope`, and `scp` claims (space-separated strings or arrays) to `ROLE_*`
+  authorities, so `{"sub":"alice","roles":["REVIEWER","FINANCE"]}` yields principal `alice` with roles REVIEWER and
+  FINANCE, and a policy `approverRoles: ["REVIEWER"]` accepts it. `sub` (or `preferred_username` when absent) is the
+  subject. Unauthenticated 401 / forbidden 403 use the same JSON envelope (no Basic challenge).
+
+The demo uses in-memory users `requester` (RUNNER), `reviewer` (RUNNER, REVIEWER), `finance` (FINANCE), and
+`admin` (ADMIN), password = username, with BCrypt cost 4 for local use only. Stateless HTTP Basic verifies the
+password on every request; with BCrypt cost 10 this dominated benchmark latency (9–11 runs/s) — use `jwt` or an
+identity-aware proxy in production. `weft.security.enabled=false` turns the security auto-configuration off.
+Defining your own `SecurityFilterChain` (or `PrincipalResolver`) bean replaces the auto-configured one; endpoint
+rules are then yours.
+
+**Legacy API key (starter only).** Without the security module, the starter API is open by default. Set
+`WEFT_API_KEY` (`weft.api-key`) to require the key on every non-GET `/api/**` request (`GET`, `HEAD`, `OPTIONS`,
+static assets and actuator stay open); send `X-API-Key: <key>` or `Authorization: Bearer <key>` (constant-time
+comparison). It is a single shared key, not a user system. If the security module is on the classpath and you
+want this mode, set `weft.security.enabled=false` and exclude Boot's security auto-configuration in the app, and
+note that role-restricted/SoD approvals cannot be satisfied over this unsecured HTTP mode (`decidedBy` is recorded
+as an unverified subject with no roles).
 
 ### Workflows
 
@@ -270,7 +379,10 @@ a config block for a different type is rejected.
       "when": "input.amount > 250 or steps.triage.output.risk == 'high'",
       "approval": {
         "description": "Approve a refund of INR {{ input.amount }} for {{ input.orderId }}?",
-        "timeoutSeconds": 3600
+        "timeoutSeconds": 3600,
+        "approverRoles": ["REVIEWER", "FINANCE"],
+        "requiredApprovals": 2,
+        "separationOfDuties": true
       }
     }
   ]
@@ -293,7 +405,7 @@ a config block for a different type is rejected.
 | `retry.maxDelayMs` | 0–300000 (default 5000) |
 | `llm` | required for `llm` steps; `prompt` required; `temperature` 0–2 (default 0); `maxTokens` 1–16384 (default 512); `expectJson` default false; `model` default from config |
 | `http` | required for `http` steps; `url` starts with `http://`, `https://` or a `{{ … }}` placeholder; `method` one of GET/POST/PUT/PATCH/DELETE (default GET); `timeoutSeconds` 1–30 (default 10); header names `[A-Za-z0-9-]{1,64}` |
-| `approval` | optional for `approval` steps; `timeoutSeconds` 1–2592000 (default 3600); `description` is a template rendered when the step parks; when omitted the prompt is `Approve step '<label>'?` |
+| `approval` | optional for `approval` steps; `timeoutSeconds` 1–2592000 (default 3600); `description` is a template rendered when the step parks; when omitted the prompt is `Approve step '<label>'?`; `approverRoles` optional (≤ 10 role names `[A-Za-z][A-Za-z0-9_-]{0,47}`, unique ignoring case; empty = any authenticated approver); `requiredApprovals` 1–10 (default 1); `separationOfDuties` boolean (default false) |
 | `tool` | required for `tool` steps; `name` optional (defaults to the step `key`), must match `[A-Za-z][A-Za-z0-9_.-]{0,63}` and exist in the running `ToolRegistry` at registration time |
 
 **Templates and expressions**
@@ -326,7 +438,9 @@ the limitations in the README. Prefer a Java tool step when payloads need proper
 - Steps run sequentially, top to bottom. A step whose `when` is false is recorded as `SKIPPED` (with a
   `step.skipped` event) and the run moves on.
 - `approval` steps always get `maxAttempts = max(3, retry.maxAttempts)` so a worker crash in the tiny window
-  between claiming and parking the step is recoverable.
+  between claiming and parking the step is recoverable. Once parked, decisions follow the [approval policy](#approval-authorization):
+  eligible roles, distinct-approver quorum, separation of duties, one vote per principal, veto on rejection, and
+  expiry at `timeoutSeconds`. A partial quorum leaves the run `WAITING_APPROVAL` and records `approval.vote_recorded`.
 - `expectJson: true` parses the LLM reply (after stripping a ```json fence) and requires a JSON object; a
   non-object reply is a retryable `LlmException`. `expectJson: false` returns parsed JSON if the text happens to be
   JSON, otherwise the raw text.
@@ -388,11 +502,11 @@ Returns `RunDetail`:
 
 | Field | Meaning |
 |---|---|
-| `id`, `workflow`, `workflowVersion`, `status` | run identity and state |
+| `id`, `workflow`, `workflowVersion`, `status`, `createdBy` | run identity and state; `createdBy` is the submitting principal's subject (null in unsecured mode) and is what separation-of-duties policies compare against |
 | `input` | submitted input |
 | `error` | terminal error message (null unless failed) |
 | `createdAt`, `startedAt`, `finishedAt`, `durationMs` | timestamps; `durationMs` is `finishedAt − createdAt` once terminal, otherwise live |
-| `steps[]` | one entry per materialized step, ordered by `index`: `id`, `key`, `name`, `index`, `type` (`llm`/`http`/`approval`/`tool`), `status`, `attempt`, `maxAttempts`, `scheduledAt`, `startedAt`, `finishedAt`, `durationMs`, `output`, `error`, `approvalPrompt`, `approvalExpiresAt`, `approvedBy`, `decidedAt`, `llm` (`model`, `promptTokens`, `completionTokens`, `costMicros`), `attempts[]` |
+| `steps[]` | one entry per materialized step, ordered by `index`: `id`, `key`, `name`, `index`, `type` (`llm`/`http`/`approval`/`tool`), `status`, `attempt`, `maxAttempts`, `scheduledAt`, `startedAt`, `finishedAt`, `durationMs`, `output`, `error`, `approvalPrompt`, `approvalExpiresAt`, `approvedBy`, `decidedAt`, `approvalsRequired` (approval steps), `approverRoles` (approval steps), `approvalDecisions[]` (`subject`, `roles`, `decision`, `comment`, `decidedAt`), `llm` (`model`, `promptTokens`, `completionTokens`, `costMicros`), `attempts[]` |
 | `steps[].attempts[]` | `attempt`, `status` (`RUNNING`, `WAITING`, `SUCCEEDED`, `FAILED`, `LEASE_EXPIRED`, `APPROVED`, `REJECTED`, `EXPIRED`), `error`, `startedAt`, `finishedAt`, `durationMs` |
 | `events[]` | append-only audit trail, ordered by `seq`: `seq`, `type`, `payload`, `createdAt` |
 
@@ -400,41 +514,62 @@ Run statuses: `RUNNING`, `WAITING_APPROVAL`, `SUCCEEDED`, `FAILED`.
 Step statuses: `QUEUED`, `RUNNING`, `RETRY_SCHEDULED`, `WAITING_APPROVAL`, `SUCCEEDED`, `FAILED`, `SKIPPED`.
 
 Event types: `run.created`, `step.queued`, `step.skipped`, `step.succeeded`, `step.attempt_failed`,
-`step.retry_scheduled`, `step.lease_expired`, `step.failed`, `approval.requested`, `approval.approved`,
-`approval.rejected`, `approval.expired`, `run.succeeded`, `run.failed`.
+`step.retry_scheduled`, `step.lease_expired`, `step.failed`, `approval.requested`, `approval.vote_recorded`,
+`approval.approved`, `approval.rejected`, `approval.expired`, `run.succeeded`, `run.failed`.
 
 `step.retry_scheduled` payload has `reason: "error" | "lease_expired"`, `delayMs`, `attempt`, `nextAttempt`.
+`approval.vote_recorded` payload has `step`, `index`, `approvedBy` (the voting subject), `comment`, `approvals`
+(number of approvals so far), `requiredApprovals`, `waitedMs`. `approval.approved` adds `approvals` (list of
+approving subjects) and `requiredApprovals`; approval output has `{approved, decidedBy, comment?, decidedAt,
+requiredApprovals, approvers}`.
 
 For a `tool` step, `llm` is null and `output` is whatever the handler returned after JSON normalisation (for example
 `{"refundId":"RF-…","status":"issued","replayed":false,…}`).
 
 #### `POST /api/runs/{runId}/steps/{stepId}/decision`
 
-Decide a parked approval step.
+Decide a parked approval step as the authenticated principal. In the demo/security mode, Basic/auth credentials
+identify the voter; the `decidedBy` body field is ignored. Only in unsecured starter mode (no security integration)
+is `decidedBy` used as the unverified subject (default `reviewer`, ≤ 80 chars, no roles — policy steps that need
+roles or SoD fail closed).
 
 ```bash
-curl -s -X POST localhost:8088/api/runs/$RUN_ID/steps/$STEP_ID/decision \
+# first approver
+curl -s -u reviewer:reviewer -X POST localhost:8088/api/runs/$RUN_ID/steps/$STEP_ID/decision \
   -H 'Content-Type: application/json' \
-  -d '{"decision":"approve","decidedBy":"meera@support","comment":"Verified with customer"}'
+  -d '{"decision":"approve","comment":"Verified with customer"}'
+# second distinct approver
+curl -s -u finance:finance -X POST localhost:8088/api/runs/$RUN_ID/steps/$STEP_ID/decision \
+  -H 'Content-Type: application/json' \
+  -d '{"decision":"approve","comment":"Budget confirmed"}'
 ```
 
 | Field | Rules |
 |---|---|
 | `decision` | `approve` or `reject` (case-insensitive, required) |
-| `decidedBy` | optional, ≤ 80 chars, defaults to `reviewer` |
 | `comment` | optional, ≤ 500 chars |
+| `decidedBy` | only used in unsecured mode; ≤ 80 chars, defaults to `reviewer` |
 
-Returns `200` with the updated `RunDetail`.
+Returns `200` with the updated `RunDetail` (which may still be `WAITING_APPROVAL` after a partial approval).
 
-- **Approve:** the step becomes `SUCCEEDED` with output `{"approved":true,"decidedBy":"…","comment":"…","decidedAt":"…"}`,
-  the next eligible step is queued in the same transaction, and the run returns to `RUNNING` (or completes if no
-  steps remain).
-- **Reject:** the step becomes `FAILED`, the run becomes `FAILED` with `error`, nothing further is queued, so no
-  later side effects (e.g. the refund) happen.
-- Deciding an already-decided step (or a run that is no longer waiting) returns `409 APPROVAL_NOT_PENDING` /
-  `409 RUN_NOT_WAITING`; the decision is atomic and cannot be applied twice.
-- If nobody decides before `approval.timeoutSeconds`, the reaper fails the step and run with
-  `Approval timed out after Ns` (`approval.expired` event).
+- **Approve (quorum pending):** if fewer than `requiredApprovals` distinct approvals exist, the vote is recorded
+  (`approval.vote_recorded`), the step/run remain `WAITING_APPROVAL`, and the response shows the vote in
+  `steps[].approvalDecisions[]` with output still null.
+- **Approve (final):** the step becomes `SUCCEEDED` with output `{approved:true, decidedBy:<final approver>,
+  comment?, decidedAt, requiredApprovals, approvers:[…]}`, the next eligible step is queued in the same
+  transaction, and the run returns to `RUNNING` (or completes if no steps remain).
+- **Reject:** any eligible principal's rejection vetoes immediately: the step becomes `FAILED`, the run becomes
+  `FAILED` with `error`, nothing further is queued, so no later side effects (e.g. the refund) happen. Output is
+  `{approved:false, decidedBy:<rejecting subject>, comment?, decidedAt, requiredApprovals, approvers:[prior]}`.
+- **Authorization:** a principal without a role listed in `approverRoles` gets `403 ROLE_REQUIRED`; the run creator
+  on a `separationOfDuties` step gets `403 SELF_APPROVAL_FORBIDDEN`; a SoD step on a run without `createdBy` gets
+  `403 SOD_UNVERIFIABLE`. Denied decisions record nothing.
+- **Idempotency:** the same principal sending the same decision again is a no-op (`200`, no extra decision row or
+  event); sending the opposite decision gets `409 ALREADY_DECIDED`.
+- Deciding an already-decided step, a partial-quorum step after a veto, or a run that is no longer waiting returns
+  `409 APPROVAL_NOT_PENDING` / `409 RUN_NOT_WAITING`; decisions are serialised on the step row lock.
+- If a quorum is not reached before `approval.timeoutSeconds`, the reaper fails the step and run with
+  `Approval timed out after Ns` (`approval.expired` event); recorded votes remain for audit.
 
 ### Stats
 
@@ -524,10 +659,10 @@ The demo's `RefundTools.issueRefund` (`@AgentTool(name = "issue_refund")`) reads
 | Path | Purpose |
 |---|---|
 | `GET /` | Vanilla-JS dashboard (launch scenarios, watch runs, approve/reject, inspect steps/attempts/events) |
-| `GET /actuator/health` (+ `/liveness`, `/readiness`) | Health probes; details hidden (`show-details: never`) |
-| `GET /actuator/prometheus` | Prometheus scrape endpoint (demo adds actuator + `micrometer-registry-prometheus`) |
-| `GET /actuator/metrics`, `/actuator/metrics/{name}` | Micrometer metric inspection |
-| `GET /actuator/info` | Empty info endpoint |
+| `GET /actuator/health` (+ `/liveness`, `/readiness`) | Health probes; public; details hidden (`show-details: never`) |
+| `GET /actuator/prometheus` | Prometheus scrape endpoint — requires role `ADMIN` under the demo's Spring Security setup (`ops/prometheus.yml` sends the admin Basic credentials); return `500` if requested with `Accept: application/json`, use plain `curl`/Prometheus scraping |
+| `GET /actuator/metrics`, `/actuator/metrics/{name}` | Micrometer metric inspection — `ADMIN` only |
+| `GET /actuator/info` | Empty info endpoint (public) |
 
 ### Metrics (as exported on `/actuator/prometheus`)
 
@@ -544,8 +679,9 @@ All meters carry `application="weft"` (demo sets `management.metrics.tags.applic
 | `weft_step_duration_seconds` | timer (histogram buckets) | `type`, `status` | Step attempt duration |
 | `weft_approvals_pending` | gauge | — | Approval steps currently `WAITING_APPROVAL` |
 | `weft_approvals_requested_total` | counter | — | Approval steps parked |
-| `weft_approvals_decisions_total` | counter | `decision` (`approved`, `rejected`, `expired`) | Approval outcomes |
-| `weft_approval_wait_seconds` | timer (histogram buckets) | `decision` | Time a run waited for a human |
+| `weft_approvals_decisions_total` | counter | `decision` (`approved`, `rejected`, `expired`) | Finalized approval outcomes |
+| `weft_approvals_votes_total` | counter | `decision` (`approve`, `reject`) | Every individual approval decision recorded (including partial approvals still awaiting a quorum) |
+| `weft_approval_wait_seconds` | timer (histogram buckets) | `decision` | Time a run waited for a human until the finalizing decision/expiry |
 | `weft_llm_tokens_total` | counter | `model`, `kind` (`prompt`, `completion`) | Estimated/actual tokens |
 | `weft_llm_cost_micros_total` | counter | `model` | List-price cost estimate (micro-dollars) |
 | `weft_tool_invocations_total` | counter (**AOP**) | `tool`, `outcome` (`success`, `error`) | Calls to `@AgentTool` methods, recorded by `AgentToolAspect` |
@@ -567,7 +703,10 @@ demo's `application.yml` maps the environment variables below. Any property can 
 | `WEFT_ENABLED` | `weft.enabled` | `true` | Master switch for all weft auto-configuration |
 | `WEFT_HTTP_ENABLED` | `weft.http.enabled` | `true` | Optional starter HTTP API; `false` = no weft endpoints |
 | `WEFT_AOP_ENABLED` | `weft.aop.enabled` | `true` | `AgentToolAspect` + AOP proxying; `false` = tools run uninstrumented |
-| `WEFT_API_KEY` | `weft.api-key` | empty (off) | Require `X-API-Key`/Bearer on non-GET `/api/**` (trimmed) |
+| `WEFT_SECURITY_ENABLED` | `weft.security.enabled` | `true` | Enable the Spring Security auto-configuration (only relevant when `weft-spring-security-starter` is on the classpath) |
+| `WEFT_SECURITY_MODE` | `weft.security.mode` | `basic` | `basic` (HTTP Basic via the app's `UserDetailsService`) or `jwt` (OAuth2 resource server; configure `spring.security.oauth2.resourceserver.jwt.issuer-uri` / `jwk-set-uri`) |
+| `weft.security.runner-role` / `weft.security.admin-role` | — | `RUNNER` / `ADMIN` | Role names required for `POST /api/runs` and `POST /api/workflows` + non-health actuator |
+| `WEFT_API_KEY` | `weft.api-key` | empty (off) | Legacy starter-only mode: require `X-API-Key`/Bearer on non-GET `/api/**` (trimmed); leave empty when using Spring Security |
 | `WEFT_BASE_URL` | `weft.base-url` | `http://localhost:8088` | Base URL tools use to call the demo CRM/refunds endpoints |
 | `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | `spring.datasource.*` (demo) | `localhost`, `5433`, `weft`, `weft`, `weft` | PostgreSQL connection |
 | `DB_POOL_SIZE` | `spring.datasource.hikari.maximum-pool-size` | `16` | Hikari maximum pool size |
@@ -589,6 +728,12 @@ demo's `application.yml` maps the environment variables below. Any property can 
 record approval decisions while other instances (with the worker enabled) execute them. The `WeftProperties`
 record's compact constructors also trim/normalise directly constructed values (blank strings → defaults, worker
 concurrency ≥ 1, positive intervals, non-negative prices).
+
+**Demo users** (`DemoSecurityConfiguration`): `requester` (RUNNER), `reviewer` (RUNNER, REVIEWER), `finance`
+(FINANCE), `admin` (ADMIN); username = password, BCrypt cost 4 (demo-only; HTTP Basic re-checks the password on
+every request). Override with your own `UserDetailsService`/`PasswordEncoder` beans, your own
+`SecurityFilterChain`, or `weft.security.mode=jwt` with an OAuth2 resource server. In `mode=jwt`, claims `roles`,
+`groups`, `role`, `scope`, and `scp` (space-separated or arrays) are mapped to `ROLE_<normalised>` authorities.
 
 **Mock LLM behaviour** (`MockLlmProvider`): a deterministic heuristic stand-in, not a language model. It returns
 the triage JSON (risk `high` on words like "chargeback", "lawyer", "legal", "fraud", "angry"; otherwise `low`), a
