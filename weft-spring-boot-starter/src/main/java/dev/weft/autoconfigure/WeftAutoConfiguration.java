@@ -244,9 +244,9 @@ public class WeftAutoConfiguration {
         return new LlmPricing(properties);
     }
 
-    // Property values follow the old weft.llm.provider switch: mock is missing/default,
-    // openai calls an OpenAI-compatible endpoint, and a custom LlmProvider bean simply
-    // replaces both. @ConditionalOnMissingBean lets an app define its own provider.
+    // Provider selection: "mock" (or absent) uses the deterministic offline provider,
+    // "openai" calls an OpenAI-compatible /chat/completions endpoint, and a user-defined
+    // LlmProvider bean replaces both. @ConditionalOnMissingBean lets the app's bean win.
     @Bean
     @ConditionalOnMissingBean(LlmProvider.class)
     @ConditionalOnProperty(prefix = "weft.llm", name = "provider", havingValue = "mock", matchIfMissing = true)

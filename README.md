@@ -342,7 +342,9 @@ variables are in [docs/API.md](docs/API.md).
 
 The longer version — state machines, lock order, exact SQL, fencing, auto-configuration, tool execution, failure
 modes, and alternatives considered (Temporal, Kafka/Redis, JPA, advisory locks) — is in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). For a code-level walkthrough (startup timeline, bean graph,
+transaction/fencing protocol, proxy/AOP call path, data shapes, extension recipes, debugging SQL) see
+[docs/INTERNALS.md](docs/INTERNALS.md).
 
 ## Limitations
 
@@ -409,7 +411,7 @@ weft-demo/                      sample Spring Boot app built on the starter (exe
   src/test/java/dev/weft/       EngineIT, EndToEndIT, ApiKeySecurityIT + Testcontainers support
 loadtest/                       loadtest.mjs, chaos.mjs, results/*.json (raw evidence)
 ops/                            prometheus.yml, Grafana provisioning + 24-panel dashboard
-docs/                           ARCHITECTURE.md, API.md, BENCHMARKS.md, screenshots/
+docs/                           ARCHITECTURE.md, INTERNALS.md, API.md, BENCHMARKS.md, screenshots/
 docker-compose.yml, Dockerfile, Makefile, .env.example, mvnw
 ```
 
@@ -418,6 +420,7 @@ docker-compose.yml, Dockerfile, Makefile, .env.example, mvnw
 | Document | What's in it |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module map, state machines, SQL, fencing, worker path, Java DSL + `@AgentTool` execution, auto-configuration, decisions and limitations |
+| [docs/INTERNALS.md](docs/INTERNALS.md) | Code-level walkthrough: startup order, bean graph, request/worker paths, transaction and fencing protocol, tool proxy/AOP mechanics, data shapes, extension recipes, debugging playbook, invariants |
 | [docs/API.md](docs/API.md) | Every endpoint, Java DSL/tool API, workflow JSON schema, expressions, statuses, events, error codes, metrics, properties |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Method, raw results, crash experiments A/B/C, database footprint, caveats |
 

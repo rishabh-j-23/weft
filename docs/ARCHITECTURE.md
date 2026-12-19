@@ -9,6 +9,10 @@ It is packaged **framework-first**: a reusable core and Spring Boot starter, plu
 the starter in use. The engine's mechanisms (claiming, leases, fencing, retries, approvals) are the same whether a
 workflow is declared with the Java DSL or registered as JSON; Java tools are a first-class step type.
 
+> This document explains the design and its trade-offs. For a code-level walkthrough — startup timeline, bean
+> graph, exact transaction and fencing sequence, tool proxy/AOP mechanics, data shapes, extension recipes, and a
+> debugging playbook — see [INTERNALS.md](INTERNALS.md).
+
 ## Goals and non-goals
 
 Goals

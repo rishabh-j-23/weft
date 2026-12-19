@@ -234,8 +234,9 @@ included because the starter publishes them to the same store.
 
 #### JSON definition format
 
-Strict JSON: unknown fields are rejected at registration time so typos fail loudly. Each step carries exactly one
-matching config block; config blocks for another step type are rejected.
+Strict JSON: unknown fields are rejected at registration time so typos fail loudly. A step may carry only the
+config block matching its type (`llm`, `http`, `tool` are required for their types; `approval` is optional), and
+a config block for a different type is rejected.
 
 ```json
 {
@@ -292,7 +293,7 @@ matching config block; config blocks for another step type are rejected.
 | `retry.maxDelayMs` | 0–300000 (default 5000) |
 | `llm` | required for `llm` steps; `prompt` required; `temperature` 0–2 (default 0); `maxTokens` 1–16384 (default 512); `expectJson` default false; `model` default from config |
 | `http` | required for `http` steps; `url` starts with `http://`, `https://` or a `{{ … }}` placeholder; `method` one of GET/POST/PUT/PATCH/DELETE (default GET); `timeoutSeconds` 1–30 (default 10); header names `[A-Za-z0-9-]{1,64}` |
-| `approval` | required for `approval` steps; `timeoutSeconds` 1–2592000 (default 3600); `description` is a template rendered when the step parks |
+| `approval` | optional for `approval` steps; `timeoutSeconds` 1–2592000 (default 3600); `description` is a template rendered when the step parks; when omitted the prompt is `Approve step '<label>'?` |
 | `tool` | required for `tool` steps; `name` optional (defaults to the step `key`), must match `[A-Za-z][A-Za-z0-9_.-]{0,63}` and exist in the running `ToolRegistry` at registration time |
 
 **Templates and expressions**

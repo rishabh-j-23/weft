@@ -35,7 +35,7 @@ public class CrmTools {
             CrmOrder order = client.get()
                     .uri("/api/demo/crm/orders/{orderId}?fault={fault}", input.orderId(), fault)
                     // The demo CRM keys its transient-fault counter by run, so the two
-                    // injected 503s apply per run exactly as they did for the JSON http step.
+                    // injected 503s are counted per run.
                     .header("X-Run-Id", context.runId().toString())
                     .retrieve()
                     .body(CrmOrder.class);
