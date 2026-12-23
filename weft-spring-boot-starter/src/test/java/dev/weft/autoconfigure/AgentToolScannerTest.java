@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.weft.tool.AgentTool;
 import dev.weft.tool.StepContext;
+import dev.weft.tool.ToolDefinition;
 import dev.weft.tool.ToolRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
@@ -21,6 +22,28 @@ class AgentToolScannerTest {
             assertThat(registry.names()).containsExactly("alphaTool", "ping");
             assertThat(registry.find("ping").orElseThrow().execute(null)).isEqualTo("pong");
             assertThat(registry.find("alphaTool").orElseThrow().execute(null)).isEqualTo("alpha");
+        }
+    }
+
+    @Test
+    void registersTypedAgentToolsWithGeneratedSchemaAndConvertsArguments() throws Exception {
+        try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(TypedToolsConfig.class)) {
+            ToolRegistry registry = context.getBean(ToolRegistry.class);
+            ToolDefinition definition = registry.findDefinition("lookup").orElseThrow();
+            assertThat(definition.typedArguments()).isTrue();
+            assertThat(definition.description()).isEqualTo("Lookup by id");
+            assertThat(definition.inputSchema().get("required")).isEqualTo(java.util.List.of("orderId"));
+            @SuppressWarnings("unchecked")
+            java.util.Map<String, Object> properties = (java.util.Map<String, Object>) definition.inputSchema().get("properties");
+            assertThat(properties).containsKeys("orderId", "verbose");
+
+            dev.weft.tool.StepContext ctx = new dev.weft.tool.StepContext(
+                    new dev.weft.common.JsonCodec(new com.fasterxml.jackson.databind.ObjectMapper()),
+                    java.util.UUID.randomUUID(), "typed-flow", 1, "typed-step", 1,
+                    java.util.Map.of(), java.util.Map.of(), "http://localhost");
+            Object result = definition.invoke(ctx, java.util.Map.of("orderId", "ORD-1042", "verbose", true));
+            assertThat(result).isEqualTo("ORD-1042/true/ctx=typed-step");
+            assertThat(definition.invoke(null, java.util.Map.of("orderId", "ORD-9"))).isEqualTo("ORD-9/false/ctx=null");
         }
     }
 
@@ -90,6 +113,36 @@ class AgentToolScannerTest {
         @Bean
         BadSignatureTool badSignatureTool() {
             return new BadSignatureTool();
+        }
+    }
+
+    public record LookupRequest(@dev.weft.tool.ToolParam(description = "Order id") String orderId,
+                                @dev.weft.tool.ToolParam(description = "Verbose", required = false) Boolean verbose) {
+    }
+
+    static class TypedToolBean {
+        @AgentTool(name = "lookup", description = "Lookup by id")
+        public String lookup(LookupRequest request, StepContext context) {
+            return request.orderId() + "/" + Boolean.TRUE.equals(request.verbose()) + "/ctx="
+                    + (context == null ? "null" : "typed-step");
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class TypedToolsConfig {
+        @Bean
+        ToolRegistry toolRegistry() {
+            return new ToolRegistry();
+        }
+
+        @Bean
+        AgentToolScanner agentToolScanner(ToolRegistry registry) {
+            return new AgentToolScanner(registry);
+        }
+
+        @Bean
+        TypedToolBean typedToolBean() {
+            return new TypedToolBean();
         }
     }
 

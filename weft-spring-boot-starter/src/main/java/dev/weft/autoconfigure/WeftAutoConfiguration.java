@@ -1,5 +1,13 @@
 package dev.weft.autoconfigure;
 
+import dev.weft.agent.AgentLoopExecutor;
+import dev.weft.agent.AgentPersistenceService;
+import dev.weft.agent.AgentStateStore;
+import dev.weft.agent.AgentToolCallStore;
+import dev.weft.agent.AgentToolDecisionStore;
+import dev.weft.agent.MockAgentModel;
+import dev.weft.agent.OpenAiCompatibleToolCallingModel;
+import dev.weft.agent.ToolCallingModel;
 import dev.weft.common.JsonCodec;
 import dev.weft.config.WeftProperties;
 import dev.weft.engine.Advancer;
@@ -198,10 +206,59 @@ public class WeftAutoConfiguration {
         return new EventStore(jdbc, json);
     }
 
+    /* ------------------------------------------------------------------- agent */
+
+    @Bean
+    @ConditionalOnMissingBean(AgentStateStore.class)
+    public AgentStateStore weftAgentStateStore(JdbcClient jdbc, JsonCodec json) {
+        return new AgentStateStore(jdbc, json);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AgentToolCallStore.class)
+    public AgentToolCallStore weftAgentToolCallStore(JdbcClient jdbc, JsonCodec json) {
+        return new AgentToolCallStore(jdbc, json);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AgentToolDecisionStore.class)
+    public AgentToolDecisionStore weftAgentToolDecisionStore(JdbcClient jdbc) {
+        return new AgentToolDecisionStore(jdbc);
+    }
+
+    // Agent model selection mirrors weft.llm.provider: "mock" (or absent) uses the
+    // deterministic offline tool-calling model, "openai" calls an OpenAI-compatible
+    // /chat/completions endpoint, and any user-defined ToolCallingModel bean replaces both.
+    @Bean
+    @ConditionalOnMissingBean(ToolCallingModel.class)
+    @ConditionalOnProperty(prefix = "weft.llm", name = "provider", havingValue = "mock", matchIfMissing = true)
+    public MockAgentModel weftMockAgentModel(JsonCodec json, LlmPricing pricing) {
+        return new MockAgentModel(json, pricing);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(ToolCallingModel.class)
+    @ConditionalOnProperty(prefix = "weft.llm", name = "provider", havingValue = "openai")
+    public OpenAiCompatibleToolCallingModel weftOpenAiToolCallingModel(HttpClient http, WeftProperties properties,
+                                                                       JsonCodec json, LlmPricing pricing) {
+        return new OpenAiCompatibleToolCallingModel(http, properties, json, pricing);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AgentPersistenceService.class)
+    public AgentPersistenceService weftAgentPersistenceService(TransactionTemplate tx, StepStore steps, RunStore runs,
+                                                               AttemptStore attempts, EventStore events,
+                                                               AgentStateStore states, AgentToolCallStore toolCalls,
+                                                               WeftMetrics metrics) {
+        return new AgentPersistenceService(tx, steps, runs, attempts, events, states, toolCalls, metrics);
+    }
+
     @Bean
     @ConditionalOnMissingBean(RunViewFactory.class)
-    public RunViewFactory weftRunViewFactory(Clock clock) {
-        return new RunViewFactory(clock);
+    public RunViewFactory weftRunViewFactory(Clock clock, AgentStateStore agentStates,
+                                             AgentToolCallStore agentToolCalls,
+                                             AgentToolDecisionStore agentToolDecisions) {
+        return new RunViewFactory(clock, agentStates, agentToolCalls, agentToolDecisions);
     }
 
     /* ------------------------------------------------------------------- engine */
@@ -229,24 +286,41 @@ public class WeftAutoConfiguration {
     public StepLifecycleService weftStepLifecycleService(RunStore runs, StepStore steps, AttemptStore attempts,
                                                          EventStore events, Advancer advancer, WeftMetrics metrics,
                                                          TransactionTemplate tx, WeftProperties properties,
-                                                         Clock clock) {
-        return new StepLifecycleService(runs, steps, attempts, events, advancer, metrics, tx, properties, clock);
+                                                         Clock clock, AgentToolCallStore agentToolCalls,
+                                                         AgentStateStore agentStates) {
+        return new StepLifecycleService(runs, steps, attempts, events, advancer, metrics, tx, properties, clock,
+                agentToolCalls, agentStates);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AgentLoopExecutor.class)
+    public AgentLoopExecutor weftAgentLoopExecutor(WeftProperties properties, Expressions expressions, JsonCodec json,
+                                                   ToolRegistry tools, ToolExecutor toolExecutor,
+                                                   ToolCallingModel model, AgentPersistenceService persistence,
+                                                   StepLifecycleService lifecycle) {
+        return new AgentLoopExecutor(properties, expressions, json, tools, toolExecutor, model, persistence, lifecycle);
     }
 
     @Bean
     @ConditionalOnMissingBean(RunService.class)
     public RunService weftRunService(RunStore runs, StepStore steps, AttemptStore attempts, EventStore events,
                                      WorkflowStore workflows, RunViewFactory views, ApprovalDecisionStore decisions,
-                                     Advancer advancer, WeftMetrics metrics, JsonCodec json, TransactionTemplate tx) {
-        return new RunService(runs, steps, attempts, events, workflows, views, decisions, advancer, metrics, json, tx);
+                                     Advancer advancer, WeftMetrics metrics, JsonCodec json, TransactionTemplate tx,
+                                     AgentStateStore agentStates, AgentToolCallStore agentToolCalls) {
+        return new RunService(runs, steps, attempts, events, workflows, views, decisions, advancer, metrics, json, tx,
+                agentStates, agentToolCalls);
     }
 
     @Bean
     @ConditionalOnMissingBean(ApprovalService.class)
     public ApprovalService weftApprovalService(StepStore steps, RunStore runs, AttemptStore attempts, EventStore events,
                                                ApprovalDecisionStore decisions, RunViewFactory views, Advancer advancer,
-                                               WeftMetrics metrics, TransactionTemplate tx, Clock clock) {
-        return new ApprovalService(steps, runs, attempts, events, decisions, views, advancer, metrics, tx, clock);
+                                               WeftMetrics metrics, TransactionTemplate tx, Clock clock,
+                                               AgentToolCallStore agentToolCalls,
+                                               AgentToolDecisionStore agentToolDecisions,
+                                               AgentStateStore agentStates) {
+        return new ApprovalService(steps, runs, attempts, events, decisions, views, advancer, metrics, tx, clock,
+                agentToolCalls, agentToolDecisions, agentStates);
     }
 
     /* ------------------------------------------------------------------ executors */
@@ -292,9 +366,10 @@ public class WeftAutoConfiguration {
     @ConditionalOnMissingBean(WorkerLoop.class)
     public WorkerLoop weftWorkerLoop(WeftProperties properties, StepLifecycleService lifecycle, RunStore runs,
                                      StepStore steps, LlmExecutor llmExecutor, HttpExecutor httpExecutor,
-                                     ToolExecutor toolExecutor, Expressions expressions, JsonCodec json,
+                                     ToolExecutor toolExecutor, AgentLoopExecutor agentExecutor,
+                                     Expressions expressions, JsonCodec json,
                                      @Qualifier("stepExecutor") ExecutorService stepExecutor) {
         return new WorkerLoop(properties, lifecycle, runs, steps, llmExecutor, httpExecutor, toolExecutor,
-                expressions, json, stepExecutor);
+                agentExecutor, expressions, json, stepExecutor);
     }
 }

@@ -17,7 +17,11 @@
         { key: "leaseRecoveries", visible: true },
         { key: "llmPromptTokens", visible: false },
         { key: "llmCompletionTokens", visible: false },
-        { key: "llmCostMicros", visible: false }
+        { key: "llmCostMicros", visible: false },
+        { key: "agentToolCalls", visible: false },
+        { key: "agentPendingToolApprovals", visible: false },
+        { key: "agentDeniedToolCalls", visible: false },
+        { key: "agentTurns", visible: false }
     ];
 
     const KPI_META = {
@@ -30,7 +34,11 @@
         leaseRecoveries: { label: "lease recoveries", tone: "warn" },
         llmPromptTokens: { label: "prompt tokens", tone: "" },
         llmCompletionTokens: { label: "completion tokens", tone: "" },
-        llmCostMicros: { label: "LLM cost", tone: "" }
+        llmCostMicros: { label: "LLM cost", tone: "" },
+        agentToolCalls: { label: "agent tool calls", tone: "info" },
+        agentPendingToolApprovals: { label: "agent pending approvals", tone: "warn" },
+        agentDeniedToolCalls: { label: "agent denied tool calls", tone: "warn" },
+        agentTurns: { label: "agent turns", tone: "" }
     };
 
     const STATUS_FILTERS = [
@@ -798,8 +806,64 @@
         }).join("") + `</div>`;
     }
 
+    function agentTimelineHtml(agent) {
+        if (!agent) return "";
+        const calls = agent.toolCalls || [];
+        const transcript = agent.transcript || [];
+        const cost = "$" + (Number(agent.costMicros || 0) / 1e6).toFixed(6);
+        let html = `<div class="agent-panel">
+            <div class="agent-summary">
+                <span class="policy-chip">model: ${esc(agent.model || "-")}</span>
+                <span class="policy-chip">turns: ${esc(agent.turns)}</span>
+                <span class="policy-chip">tool calls: ${esc(agent.toolCallCount)}</span>
+                <span class="policy-chip">tokens: ${esc(agent.promptTokens)} in / ${esc(agent.completionTokens)} out</span>
+                <span class="policy-chip">est. ${esc(cost)}</span>
+                ${agent.status ? `<span class="policy-chip">state: ${esc(agent.status)}</span>` : ""}
+                ${agent.stopReason ? `<span class="policy-chip on">stop: ${esc(agent.stopReason)}</span>` : ""}
+            </div>
+            ${agent.finalOutput != null ? `<div class="agent-call-args"><span class="k">final</span> <code>${esc(typeof agent.finalOutput === "string" ? agent.finalOutput : JSON.stringify(agent.finalOutput))}</code></div>` : ""}`;
+        if (calls.length) {
+            html += `<div class="agent-calls">` + calls.map((c) => {
+                const decisions = c.decisions || [];
+                const args = c.arguments && Object.keys(c.arguments).length ? JSON.stringify(c.arguments) : "";
+                const pill = c.status === "SUCCEEDED" ? "SUCCEEDED"
+                    : c.status === "AWAITING_APPROVAL" ? "WAITING_APPROVAL" : "FAILED";
+                let result = "";
+                if (c.status === "SUCCEEDED" && c.result != null) result = `<pre class="json">${esc(pretty(c.result))}</pre>`;
+                if (c.error) result = `<div class="step-error">${esc(c.error)}</div>`;
+                return `<div class="agent-call">
+                    <div class="agent-call-head">
+                        <span class="step-index">${String(c.sequence || 0).padStart(2, "0")}</span>
+                        <span class="step-key">${esc(c.tool)}</span>
+                        <span class="pill ${pill}">${esc(c.status)}</span>
+                        ${c.durationMs != null ? `<span class="step-dur">${esc(fmtDuration(c.durationMs))}</span>` : ""}
+                    </div>
+                    <div class="agent-call-meta"><code>${esc(c.toolCallId)}</code> &rarr; <code>${esc(c.idempotencyKey)}</code></div>
+                    ${args ? `<div class="agent-call-args"><span class="k">args</span> <code>${esc(args)}</code></div>` : ""}
+                    ${c.approvalPrompt ? `<div class="approval-prompt">${esc(c.approvalPrompt)}</div>` : ""}
+                    ${approvalVotesHtml(decisions)}
+                    ${c.approvedBy ? `<div class="approval-decided">Decided by <strong>${esc(c.approvedBy)}</strong>${c.decidedAt ? ` - ${esc(ago(c.decidedAt))}` : ""}</div>` : ""}
+                    ${result}
+                </div>`;
+            }).join("") + `</div>`;
+        }
+        if (transcript.length) {
+            html += `<details class="agent-transcript"><summary>Agent transcript - ${transcript.length} message(s)</summary>` + transcript.map((m) => {
+                const tc = m.toolCalls && m.toolCalls.length
+                    ? `<div class="agent-call-meta">tool calls: ${m.toolCalls.map((t) => `<code>${esc(t.name)}(${esc(JSON.stringify(t.arguments || {}))})</code>`).join(" ")}</div>`
+                    : "";
+                const role = m.role === "tool" ? `tool: ${esc(m.toolName || "")} [${esc(m.toolCallId || "")}]` : esc(m.role);
+                return `<div class="agent-message role-${esc(m.role)}"><div class="agent-message-role">${role}</div><pre class="json">${esc(m.content || "")}</pre>${tc}</div>`;
+            }).join("") + `</details>`;
+        }
+        html += `</div>`;
+        return html;
+    }
+
     function eventClass(type) {
-        if (type.indexOf("fail") >= 0 || type.indexOf("reject") >= 0 || type.indexOf("expire") >= 0) return "failed";
+        if (type.indexOf("fail") >= 0 || type.indexOf("reject") >= 0 || type.indexOf("expire") >= 0
+            || type.indexOf("guardrail") >= 0 || type.indexOf("denied") >= 0 || type.indexOf("budget") >= 0
+            || type.indexOf("loop_stopped") >= 0) return "failed";
         if (type.indexOf("succeeded") >= 0 || type.indexOf("approved") >= 0) return "succeeded";
         if (type.indexOf("approval") >= 0 || type.indexOf("lease") >= 0 || type.indexOf("retry") >= 0) return "waiting";
         return "";
@@ -868,6 +932,7 @@
             const comment = step.output && step.output.comment ? ` — "${esc(step.output.comment)}"` : "";
             html += `<div class="approval-decided">${approved ? "Approved" : "Rejected"} by <strong>${esc(step.approvedBy)}</strong>${comment} · ${esc(ago(step.decidedAt))}</div>`;
         }
+        if (step.agent) html += agentTimelineHtml(step.agent);
         if (decisions.length && status !== "WAITING_APPROVAL" && isApproval) {
             html += approvalVotesHtml(decisions);
         }
@@ -891,7 +956,7 @@
             </div>`;
         }
 
-        if (step.output != null && status === "SUCCEEDED" && !isApproval) {
+        if (step.output != null && status === "SUCCEEDED" && !isApproval && !step.agent) {
             html += `<div class="step-output"><details class="output-details" open><summary>Output</summary><pre class="json">${esc(pretty(step.output))}</pre></details></div>`;
         }
 

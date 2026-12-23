@@ -592,6 +592,32 @@ details.output-details pre.json { margin-top: 5px; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .toast.error { border-color: var(--red-border); color: #fecaca; }
 
+/* ---------- Agent timeline ---------- */
+
+.agent-panel { margin: 9px 0 0 25px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); padding: 9px 10px; }
+.agent-summary { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 7px; }
+.agent-summary .policy-chip { font-family: var(--mono); font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--panel); border: 1px solid var(--border); color: var(--muted); }
+.agent-summary .policy-chip.on { color: var(--amber); border-color: var(--amber-border); background: var(--amber-dim); }
+.agent-calls { display: grid; gap: 6px; }
+.agent-call { border: 1px solid var(--border); border-radius: 6px; background: var(--panel); padding: 7px 8px; }
+.agent-call-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.agent-call-meta { margin-top: 4px; font-family: var(--mono); font-size: 10px; color: var(--muted); word-break: break-all; }
+.agent-call-meta code { color: var(--violet); }
+.agent-call-args { margin-top: 4px; font-family: var(--mono); font-size: 10px; color: var(--muted); word-break: break-word; }
+.agent-call-args .k { color: var(--text); }
+.agent-call .approval-prompt { margin: 6px 0 0; }
+.agent-call .approval-decided { margin: 5px 0 0; }
+.agent-call pre.json { margin: 5px 0 0; max-height: 160px; overflow: auto; }
+.agent-transcript { margin-top: 8px; }
+.agent-transcript summary { cursor: pointer; color: var(--muted); font-size: 11px; user-select: none; }
+.agent-transcript summary:hover { color: var(--text); }
+.agent-message { margin-top: 6px; border-left: 2px solid var(--border); padding-left: 8px; }
+.agent-message.role-system { border-left-color: var(--violet); }
+.agent-message.role-assistant { border-left-color: var(--accent); }
+.agent-message.role-tool { border-left-color: var(--amber); }
+.agent-message-role { font-family: var(--mono); font-size: 10px; text-transform: uppercase; color: var(--muted); }
+.agent-message pre.json { margin: 3px 0 0; max-height: 180px; overflow: auto; white-space: pre-wrap; }
+
 /* ---------- Responsive ---------- */
 
 @media (max-width: 1320px) {

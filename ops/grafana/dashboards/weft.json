@@ -1,7 +1,7 @@
 {
   "uid": "weft-overview",
   "title": "weft — durable agent runtime",
-  "description": "Run outcomes, step attempt and @AgentTool latency, retries, lease recoveries, approvals, and LLM usage. Panels query metrics emitted by WeftMetrics and AgentToolAspect.",
+  "description": "Run outcomes, step attempt and @AgentTool latency, retries, lease recoveries, approvals, LLM usage, and the durable agent loop (turns, tool calls, tool-call approvals, guardrails, agent tool latency). Panels query metrics emitted by WeftMetrics and AgentToolAspect.",
   "tags": [
     "weft",
     "agents",
@@ -9,7 +9,7 @@
   ],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "refresh": "5s",
   "time": {
     "from": "now-15m",
@@ -987,6 +987,252 @@
         {
           "refId": "C",
           "expr": "histogram_quantile(0.99, sum by (le, tool) (rate(weft_tool_duration_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "p99 {{tool}}"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "row",
+      "title": "Durable agent loop - turns, tool calls, approvals, guardrails",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 58
+      },
+      "panels": []
+    },
+    {
+      "id": 28,
+      "type": "timeseries",
+      "title": "Agent model turns by outcome",
+      "description": "weft_agent_turns_total: persisted tool-calling model turns, outcome=tools|final.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "weft-prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 59
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 40
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (increase(weft_agent_turns_total[$__rate_interval]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "timeseries",
+      "title": "Agent tool calls by tool / outcome",
+      "description": "weft_agent_tool_calls_total: durable agent tool calls committed by the engine, tagged by tool and succeeded/failed.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "weft-prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 59
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 40
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (tool, outcome) (increase(weft_agent_tool_calls_total[$__rate_interval]))",
+          "legendFormat": "{{tool}} - {{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "timeseries",
+      "title": "Agent tool-call approvals by outcome",
+      "description": "weft_agent_tool_approvals_total: dynamic per-tool-call approval lifecycle (requested, voted, approved, rejected, expired).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "weft-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 68
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 40
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (increase(weft_agent_tool_approvals_total[$__rate_interval]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 31,
+      "type": "timeseries",
+      "title": "Agent guardrails triggered by reason",
+      "description": "weft_agent_guardrails_total: max_turns_exceeded, max_tool_calls_exceeded, token_budget_exceeded, cost_budget_exceeded, loop_detected, invalid_output.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "weft-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 68
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 40
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason) (increase(weft_agent_guardrails_total[$__rate_interval]))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 32,
+      "type": "timeseries",
+      "title": "Agent tool call duration - p50 / p95 / p99 by tool",
+      "description": "weft_agent_tool_duration_seconds: duration of durable agent tool calls recorded by the engine.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "weft-prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 76
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le, tool) (rate(weft_agent_tool_duration_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "p50 {{tool}}"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le, tool) (rate(weft_agent_tool_duration_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "p95 {{tool}}"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le, tool) (rate(weft_agent_tool_duration_seconds_bucket[$__rate_interval])))",
           "legendFormat": "p99 {{tool}}"
         }
       ]

@@ -5,6 +5,14 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.Mockito.mock;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.weft.agent.AgentLoopExecutor;
+import dev.weft.agent.AgentPersistenceService;
+import dev.weft.agent.AgentStateStore;
+import dev.weft.agent.AgentToolCallStore;
+import dev.weft.agent.AgentToolDecisionStore;
+import dev.weft.agent.MockAgentModel;
+import dev.weft.agent.OpenAiCompatibleToolCallingModel;
+import dev.weft.agent.ToolCallingModel;
 import dev.weft.common.JsonCodec;
 import dev.weft.config.WeftProperties;
 import dev.weft.engine.Advancer;
@@ -94,6 +102,15 @@ class WeftAutoConfigurationTest {
             assertThat(context).hasSingleBean(ToolRegistry.class);
             assertThat(context).hasSingleBean(ToolExecutor.class);
             assertThat(context).hasSingleBean(AgentToolScanner.class);
+            assertThat(context).hasSingleBean(AgentStateStore.class);
+            assertThat(context).hasSingleBean(AgentToolCallStore.class);
+            assertThat(context).hasSingleBean(AgentToolDecisionStore.class);
+            assertThat(context).hasSingleBean(AgentPersistenceService.class);
+            assertThat(context).hasSingleBean(AgentLoopExecutor.class);
+            assertThat(registry.find("weft.agent.turns").tag("outcome", "tools")
+                    .counter()).isNotNull().extracting(Counter::count).isEqualTo(0.0);
+            assertThat(registry.find("weft.agent.tool.approvals").tag("outcome", "requested")
+                    .counter()).isNotNull().extracting(Counter::count).isEqualTo(0.0);
             assertThat(context).hasSingleBean(LlmExecutor.class);
             assertThat(context).hasSingleBean(WorkerLoop.class);
             assertThat(context).hasSingleBean(Clock.class);
@@ -102,6 +119,9 @@ class WeftAutoConfigurationTest {
             assertThat(context).hasSingleBean(MockLlmProvider.class);
             assertThat(context).doesNotHaveBean(OpenAiCompatibleLlmProvider.class);
             assertThat(context).hasSingleBean(LlmProvider.class);
+            assertThat(context).hasSingleBean(MockAgentModel.class);
+            assertThat(context).doesNotHaveBean(OpenAiCompatibleToolCallingModel.class);
+            assertThat(context).hasSingleBean(ToolCallingModel.class);
 
             WeftProperties properties = context.getBean(WeftProperties.class);
             assertThat(properties.apiKey()).isEmpty();
@@ -128,6 +148,9 @@ class WeftAutoConfigurationTest {
                     assertThat(context).hasSingleBean(OpenAiCompatibleLlmProvider.class);
                     assertThat(context).doesNotHaveBean(MockLlmProvider.class);
                     assertThat(context).hasSingleBean(LlmProvider.class);
+                    assertThat(context).hasSingleBean(OpenAiCompatibleToolCallingModel.class);
+                    assertThat(context).doesNotHaveBean(MockAgentModel.class);
+                    assertThat(context).hasSingleBean(ToolCallingModel.class);
                 });
     }
 

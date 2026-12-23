@@ -55,11 +55,34 @@ public class StatsController {
                 .query()
                 .singleRow();
 
+        long agentSteps = count("SELECT count(*) FROM agent_state");
+        long agentTurns = count("SELECT COALESCE(SUM(turn_count), 0) FROM agent_state");
+        long agentToolCalls = count("SELECT count(*) FROM agent_tool_calls");
+        long agentPendingToolApprovals = count(
+                "SELECT count(*) FROM agent_tool_calls WHERE status = 'AWAITING_APPROVAL'");
+        long agentDeniedToolCalls = count("SELECT count(*) FROM agent_tool_calls WHERE status = 'DENIED'");
+        Map<String, Object> agentTokens = jdbc.sql("""
+                        SELECT COALESCE(SUM(prompt_tokens), 0) AS prompt,
+                               COALESCE(SUM(completion_tokens), 0) AS completion,
+                               COALESCE(SUM(cost_micros), 0) AS cost
+                          FROM agent_state
+                        """)
+                .query()
+                .singleRow();
+
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("runsTotal", runsTotal);
         result.put("runsByStatus", new LinkedHashMap<>(byStatus));
         result.put("stepRetries", retries);
         result.put("leaseRecoveries", leaseRecoveries);
+        result.put("agentSteps", agentSteps);
+        result.put("agentTurns", agentTurns);
+        result.put("agentToolCalls", agentToolCalls);
+        result.put("agentPendingToolApprovals", agentPendingToolApprovals);
+        result.put("agentDeniedToolCalls", agentDeniedToolCalls);
+        result.put("agentPromptTokens", ((Number) agentTokens.get("prompt")).longValue());
+        result.put("agentCompletionTokens", ((Number) agentTokens.get("completion")).longValue());
+        result.put("agentCostMicros", ((Number) agentTokens.get("cost")).longValue());
         for (StatsExtension extension : extensions) {
             result.put(extension.key(), extension.value());
         }
