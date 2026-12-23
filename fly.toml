@@ -1,0 +1,33 @@
+# Fly.io configuration for the weft demo. See docs/DEPLOY.md for the exact commands.
+# Secrets (DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD, WEFT_BASE_URL) are set with
+# `fly secrets set ...`, not committed here. A Neon/serverless Postgres works well.
+app = "weft-demo"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  WEFT_LLM_PROVIDER = "mock"
+  WEFT_WORKER_CONCURRENCY = "4"
+  JAVA_OPTS = "-XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError"
+
+[http_service]
+  internal_port = 8088
+  force_https = true
+  # A worker must keep polling for queued steps and retries; do not stop the machine.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "30s"
+    interval = "15s"
+    method = "GET"
+    timeout = "5s"
+    path = "/actuator/health"
+
+[[vm]]
+  memory = "1gb"
+  cpu_kind = "shared"
+  cpus = 1

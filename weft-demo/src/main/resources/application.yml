@@ -22,7 +22,8 @@ spring:
     timeout-per-shutdown-phase: 25s
 
 server:
-  port: ${SERVER_PORT:8088}
+  # SERVER_PORT wins; otherwise honour PaaS PORT (Render/Railway/Heroku style); default 8088.
+  port: ${SERVER_PORT:${PORT:8088}}
   shutdown: graceful
   compression:
     enabled: true

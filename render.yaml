@@ -1,0 +1,50 @@
+# Render Blueprint - one-click demo deployment of weft-demo + managed PostgreSQL.
+# Render docs: after creating the Blueprint, copy the service URL into WEFT_BASE_URL
+# (the placeholder below assumes the service keeps the name "weft-demo").
+services:
+  - type: web
+    name: weft-demo
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /actuator/health
+    autoDeploy: true
+    envVars:
+      - key: DB_HOST
+        fromDatabase:
+          name: weft-postgres
+          property: host
+      - key: DB_PORT
+        fromDatabase:
+          name: weft-postgres
+          property: port
+      - key: DB_NAME
+        fromDatabase:
+          name: weft-postgres
+          property: database
+      - key: DB_USER
+        fromDatabase:
+          name: weft-postgres
+          property: user
+      - key: DB_PASSWORD
+        fromDatabase:
+          name: weft-postgres
+          property: password
+      # Public URL used by the demo CRM/refund tools to call back into this service.
+      # Must be https://<your-render-service>.onrender.com (no trailing slash).
+      - key: WEFT_BASE_URL
+        value: https://weft-demo.onrender.com
+      # Deterministic offline agents; set to "openai" and add WEFT_LLM_API_KEY to use a real model.
+      - key: WEFT_LLM_PROVIDER
+        value: mock
+      - key: WEFT_WORKER_CONCURRENCY
+        value: "4"
+      - key: JAVA_OPTS
+        value: "-XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError"
+
+databases:
+  - name: weft-postgres
+    plan: free
+    databaseName: weft
+    user: weft
+    postgresMajorVersion: "16"
