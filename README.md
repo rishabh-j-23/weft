@@ -824,9 +824,9 @@ weft-demo/                      sample Spring Boot app built on both starters (e
   src/test/java/dev/weft/       EngineIT, ApprovalAuthorizationIT, AgentEngineIT, AgentIT, AgentEvalIT,
                                 AgentVsWorkflowEvalIT, EndToEndIT, SecurityIT, JwtSecurityIT, ManualRetryIT,
                                 MultiInstanceIT, ApiKeySecurityIT + Testcontainers support
-loadtest/                       loadtest.mjs, chaos.mjs, agent-chaos.mjs (Basic-auth aware), results/*.json (raw evidence)
+loadtest/                       loadtest.mjs, chaos.mjs, agent-chaos.mjs, agent-eval-real.mjs (Basic-auth aware), results/*.json (raw evidence)
 ops/                            prometheus.yml (HTTP Basic for the admin scrape), Grafana provisioning + 30-panel dashboard
-docs/                           ARCHITECTURE.md, INTERNALS.md, API.md, BENCHMARKS.md, DEPLOY.md, DEMO.md, screenshots/
+docs/                           ARCHITECTURE.md, INTERNALS.md, API.md, BENCHMARKS.md, DEPLOY.md, DEMO.md, blog/durable-agent-loop.md, screenshots/
 render.yaml, fly.toml, railway.json   one-command deploy configs for the demo (see docs/DEPLOY.md)
 docker-compose.yml, Dockerfile, Makefile, .env.example, mvnw
 ```
@@ -845,7 +845,8 @@ levels, and has its own tests and README.
 | [docs/API.md](docs/API.md) | Every endpoint, bundled `/weft/` dashboard, Java DSL/tool API, approval policy fields, Spring Security modes, workflow JSON schema, expressions, statuses, events, error codes, metrics, properties |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Method (including the Basic-auth performance note), raw results, crash experiments A/B/C/D/E (including the live agent-approval kill/restart), 30-scenario agent evaluation, agent-vs-fixed-workflow comparison, database footprint, caveats |
 | [docs/DEPLOY.md](docs/DEPLOY.md) | Deploy the demo with Render Blueprint, Railway, Fly.io or Docker + Neon: env vars, smoke test, public-demo notes |
-| [docs/DEMO.md](docs/DEMO.md) | 2-minute demo recording script (submit -> tool approval -> agent timeline -> denial path) and a short blog-post outline |
+| [docs/DEMO.md](docs/DEMO.md) | 2-minute demo walkthrough (submit -> tool approval -> agent timeline -> denial path) and a short write-up outline |
+| [docs/blog/durable-agent-loop.md](docs/blog/durable-agent-loop.md) | Long-form write-up: why in-memory tool loops aren't durable, the three tables, fencing, crash windows, approvals and the measured evidence |
 
 ## License
 

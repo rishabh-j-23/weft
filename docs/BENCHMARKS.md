@@ -471,6 +471,24 @@ Reading the table honestly:
   brittle linear workflow. Real-LLM pricing would change the absolute numbers; the mock numbers only isolate
   orchestration behaviour.
 
+### Running the same 30 scenarios against a real LLM
+
+The evaluation above is deterministic and offline. To measure a real tool-calling model, start the demo with an
+OpenAI-compatible provider and run the zero-dependency driver (it submits the same 30 scenarios, casts real
+reviewer/finance decisions when the agent parks, and records run status, final output, refund-ledger delta, turns,
+tool calls, tokens, cost and p50/p95 wall-clock latency without enforcing mock-specific turn counts):
+
+```bash
+WEFT_LLM_PROVIDER=openai WEFT_LLM_API_KEY=... WEFT_LLM_MODEL=gpt-4o-mini make run
+node loadtest/agent-eval-real.mjs --model gpt-4o-mini \
+  --out loadtest/results/agent-eval-real-gpt-4o-mini.json
+```
+
+No real-model result is committed yet (that needs a provider key or a local tool-calling model); when you run it,
+add the summary line and notable failure modes below with the raw JSON link, and note the model name and date.
+Expect real models to be non-deterministic and slower; treat `strictCorrect` (run succeeded + refund-ledger delta
+matches expectation + outcome label matches) and `taskCorrectByRefundLedger` as the headline numbers.
+
 Result at the time of writing: `AgentEngineIT` **13/13**, `AgentIT` **2/2**, `AgentEvalIT` **30/30 scenarios**,
 `AgentVsWorkflowEvalIT` **60/60 runs asserted** (30 agent + 30 fixed), `MultiInstanceIT` **3/3** (including
 cross-instance agent approval and running-tool-call takeover), full reactor **160 tests, 0 failures**

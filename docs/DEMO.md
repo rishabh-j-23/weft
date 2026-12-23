@@ -1,4 +1,4 @@
-# Demo script and blog outline
+# Demo walkthrough
 
 ## 2-minute demo recording (durable `support-agent`)
 
@@ -57,9 +57,11 @@ Screenshots already captured from the running dashboard with headless Chrome:
 and approval box), `08-agent-completed.png` (schema-valid output, both approvers, executed refund) and
 `09-agent-denied.png` (denial fed back, run completed `blocked`, no refund).
 
-## Blog post outline
+## Long-form write-up outline
 
-**Title:** "Your AI agent's tool loop is not durable - here's what it takes in PostgreSQL"
+A fuller version of these notes is in [`blog/durable-agent-loop.md`](blog/durable-agent-loop.md).
+
+**Working title:** "Your AI agent's tool loop is not durable - here's what it takes in PostgreSQL"
 
 1. **The bug in the naive loop:** a Spring AI / SDK tool loop lives in memory; a crash loses the transcript,
    retries can double-charge, and a human approval cannot hold a thread for hours.
