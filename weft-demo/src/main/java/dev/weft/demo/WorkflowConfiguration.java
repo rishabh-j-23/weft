@@ -76,6 +76,86 @@ public class WorkflowConfiguration {
     }
 
     /**
+     * Flagship AI-agent showcase: a durable incident commander. The agent uses typed tools to
+     * read the incident, inspect logs and recent deploys, consult the service runbook, pause for
+     * on-call approval before the mutating rollback, verify service health, and emit a
+     * schema-validated postmortem that the second step turns into a stakeholder update.
+     * A denied rollback is fed back to the model, which reports a blocked mitigation and still
+     * completes the run.
+     */
+    @Bean
+    public Workflow incidentResponse() {
+        return Workflow.named("incident-response")
+                .description("Durable SRE incident commander: get_incident -> query_logs -> get_recent_deploys -> "
+                        + "search_runbooks -> rollback_deployment (REVIEWER/ADMIN approval with SoD; denial fed back "
+                        + "to the model) -> check_service_health -> schema-validated postmortem -> stakeholder update.")
+                .step("investigate", s -> s
+                        .name("Diagnose and mitigate incident with durable agent")
+                        .retry(3, 300, 2.0, 2000)
+                        .agent(AgentConfig.builder()
+                                .system("You are an expert SRE incident commander. Use the available tools in order: "
+                                        + "get_incident, query_logs, get_recent_deploys, search_runbooks. Correlate the "
+                                        + "error signature with the suspect deploy, follow the runbook and request "
+                                        + "rollback_deployment to the last healthy version; after a successful rollback "
+                                        + "call check_service_health. Never invent incidents, versions or remediation ids. "
+                                        + "Finish with strict JSON exactly matching this shape: "
+                                        + "{\"incidentId\":\"INC-....\",\"service\":\"...\",\"severity\":\"critical|high|medium|low\","
+                                        + "\"rootCause\":\"one sentence\",\"mitigation\":{\"action\":\"rollback_deployment|none\","
+                                        + "\"targetVersion\":\"...\",\"status\":\"completed|blocked|not_required\","
+                                        + "\"remediationId\":\"REM-... or empty\"},\"summary\":\"two sentences\"}.")
+                                .prompt("Incident {{ input.incidentId }} reported by {{ input.reporter }}.\n"
+                                        + "Title: {{ input.title }}\nSymptom: {{ input.symptom }}")
+                                .tools(ToolNames.GET_INCIDENT, ToolNames.QUERY_LOGS, ToolNames.GET_RECENT_DEPLOYS,
+                                        ToolNames.SEARCH_RUNBOOKS, ToolNames.ROLLBACK_DEPLOYMENT,
+                                        ToolNames.CHECK_SERVICE_HEALTH)
+                                .temperature(0.0)
+                                .maxTokens(700)
+                                .maxTurns(12)
+                                .maxToolCalls(10)
+                                .maxIdenticalToolCalls(2)
+                                .expectJson(true)
+                                .outputSchema(Map.of(
+                                        "type", "object",
+                                        "properties", Map.of(
+                                                "incidentId", Map.of("type", "string"),
+                                                "service", Map.of("type", "string"),
+                                                "severity", Map.of("type", "string",
+                                                        "enum", List.of("critical", "high", "medium", "low")),
+                                                "rootCause", Map.of("type", "string"),
+                                                "mitigation", Map.of(
+                                                        "type", "object",
+                                                        "properties", Map.of(
+                                                                "action", Map.of("type", "string"),
+                                                                "targetVersion", Map.of("type", "string"),
+                                                                "status", Map.of("type", "string",
+                                                                        "enum", List.of("completed", "blocked", "not_required")),
+                                                                "remediationId", Map.of("type", "string")),
+                                                        "required", List.of("action", "targetVersion", "status", "remediationId"),
+                                                        "additionalProperties", false),
+                                                "summary", Map.of("type", "string")),
+                                        "required", List.of("incidentId", "service", "severity", "rootCause", "mitigation", "summary"),
+                                        "additionalProperties", false))
+                                .toolApproval(ToolNames.ROLLBACK_DEPLOYMENT, new ApprovalConfig(
+                                        "Approve the agent's production rollback for incident {{ input.incidentId }}? "
+                                                + "Diagnostics and the runbook are attached to the step timeline.",
+                                        3600,
+                                        List.of("REVIEWER", "ADMIN"),
+                                        1,
+                                        true))
+                                .build()))
+                .step("status_update", s -> s
+                        .name("Draft stakeholder status update")
+                        .retry(2, 200, 2.0, 1000)
+                        .llm(new LlmConfig(null,
+                                "You are an incident communications lead. Write a short stakeholder status update "
+                                        + "with three bullets using only facts from the postmortem JSON. Keep it under 90 words.",
+                                "Write an incident status update for stakeholders from this structured postmortem JSON: "
+                                        + "{{ steps.investigate.output }}",
+                                0.2, 220, false)))
+                .build();
+    }
+
+    /**
      * Durable tool-calling agent: the engine asks the model for one turn at a time,
      * executes typed tools with persisted idempotency keys, parks the run for two human
      * approvers (REVIEWER/FINANCE, never the requester) before the refund tool can run,

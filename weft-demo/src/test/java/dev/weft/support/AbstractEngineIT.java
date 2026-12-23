@@ -33,6 +33,6 @@ public abstract class AbstractEngineIT {
     @BeforeEach
     void resetRunState() {
         // Workflow rows survive so the WorkflowRegistrar's refund-triage stays registered.
-        jdbc.sql("TRUNCATE runs, demo_refunds RESTART IDENTITY CASCADE").update();
+        jdbc.sql("TRUNCATE runs, demo_refunds, demo_remediations RESTART IDENTITY CASCADE").update();
     }
 }

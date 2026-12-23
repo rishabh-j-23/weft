@@ -40,6 +40,18 @@
     <aside class="sidebar">
         <section class="panel">
             <div class="panel-head">
+                <h2>AI incident commander</h2>
+                <span class="chip subtle">incident-response</span>
+            </div>
+            <p class="hint">A durable agent diagnoses a production incident with typed tools (logs, deploys, runbooks),
+                pauses for on-call approval before rolling back the suspect deploy, verifies health and writes a
+                postmortem plus stakeholder update. Open the <a href="/weft/">Ops console</a>, pick
+                <code>incident-response</code> and submit:</p>
+            <pre class="code-hint" style="white-space:pre-wrap;word-break:break-word;font-size:10.5px;color:var(--muted);background:var(--bg-elev);border:1px solid var(--border);border-radius:6px;padding:7px;margin:7px 0 0">{"incidentId":"INC-2041","reporter":"on-call-bot","title":"Checkout 5xx spike after release 4.8.2","symptom":"p99 latency 2.4s and 18% HTTP 500s on POST /payments"}</pre>
+        </section>
+
+        <section class="panel">
+            <div class="panel-head">
                 <h2>Launch a run</h2>
                 <span class="chip">refund-triage</span>
             </div>

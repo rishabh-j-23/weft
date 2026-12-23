@@ -126,7 +126,7 @@ class AgentVsWorkflowEvalIT extends AbstractEndToEndIT {
     private void resetRuns() throws InterruptedException {
         for (int attempt = 1; ; attempt++) {
             try {
-                jdbc.sql("TRUNCATE runs, demo_refunds RESTART IDENTITY CASCADE").update();
+                jdbc.sql("TRUNCATE runs, demo_refunds, demo_remediations RESTART IDENTITY CASCADE").update();
                 return;
             } catch (PessimisticLockingFailureException e) {
                 if (attempt >= 40) {

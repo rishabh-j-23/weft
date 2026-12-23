@@ -61,6 +61,24 @@ class MockLlmProviderTest {
     }
 
     @Test
+    void incidentStatusUpdateUsesPostmortemFacts() {
+        LlmResponse response = provider.complete(new LlmRequest("gpt-4o-mini",
+                "You are an incident communications lead. Write a short stakeholder status update.",
+                "Write an incident status update for stakeholders from this structured postmortem JSON: "
+                        + "{\"incidentId\":\"INC-2041\",\"service\":\"checkout-api\",\"severity\":\"high\","
+                        + "\"rootCause\":\"NullPointerException in PaymentIntentProcessor.applyRetryPolicy\","
+                        + "\"mitigation\":{\"action\":\"rollback_deployment\",\"targetVersion\":\"4.8.1\","
+                        + "\"status\":\"completed\",\"remediationId\":\"REM-AB12\"},"
+                        + "\"summary\":\"Rolled back checkout-api to 4.8.1; service health is healthy.\"}",
+                0.2, 220));
+        assertThat(response.text())
+                .contains("Incident INC-2041 status update")
+                .contains("Root cause: NullPointerException in PaymentIntentProcessor.applyRetryPolicy")
+                .contains("Mitigation (completed): Rolled back checkout-api to 4.8.1; service health is healthy.")
+                .contains("Next steps:");
+    }
+
+    @Test
     void unknownPromptGetsGenericJson() {
         LlmResponse response = provider.complete(new LlmRequest(null, "You summarize things.", "hello world", 0.0, 50));
         Map<String, Object> parsed = json.readMap(response.text());

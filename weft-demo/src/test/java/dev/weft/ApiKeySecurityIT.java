@@ -59,7 +59,7 @@ class ApiKeySecurityIT {
     @BeforeEach
     void resetRunState() {
         // Integration test classes share one Testcontainers database for the JVM.
-        jdbc.sql("TRUNCATE runs, demo_refunds RESTART IDENTITY CASCADE").update();
+        jdbc.sql("TRUNCATE runs, demo_refunds, demo_remediations RESTART IDENTITY CASCADE").update();
     }
 
     @Test

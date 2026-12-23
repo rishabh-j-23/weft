@@ -24,6 +24,13 @@ public class MockAgentModel implements ToolCallingModel {
     private static final Pattern ORDER_ID = Pattern.compile("ORD-[A-Za-z0-9-]+");
     private static final Pattern REFUND_ID = Pattern.compile("\"refundId\"\\s*:\\s*\"([^\"]+)\"");
     private static final Pattern STATUS = Pattern.compile("\"status\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern INCIDENT_ID = Pattern.compile("INC-[0-9]{4}");
+    private static final Pattern SERVICE = Pattern.compile("\"service\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern SEVERITY = Pattern.compile("\"severity\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern SUSPECT_VERSION = Pattern.compile("\"suspectVersion\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern ERROR_SIGNATURE = Pattern.compile("\"errorSignature\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern REMEDIATION_ID = Pattern.compile("\"remediationId\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern VERSION = Pattern.compile("\"version\"\\s*:\\s*\"([^\"]+)\"");
 
     private final JsonCodec json;
     private final LlmPricing pricing;
@@ -35,6 +42,9 @@ public class MockAgentModel implements ToolCallingModel {
 
     @Override
     public AgentModelResponse complete(AgentModelRequest request) {
+        if (request.tools().stream().anyMatch(tool -> "get_incident".equals(tool.name()))) {
+            return completeIncident(request);
+        }
         String allText = joinText(request.messages());
         String userText = lastUserText(request.messages());
         String orderId = firstMatch(ORDER_ID, allText, firstMatch(ORDER_ID, userText, "ORD-0000"));
@@ -172,6 +182,138 @@ public class MockAgentModel implements ToolCallingModel {
         String model = "mock/" + (request.model() == null || request.model().isBlank() ? "default" : request.model());
         return new AgentModelResponse(message, model, promptTokens, completionTokens,
                 pricing.costMicros(promptTokens, completionTokens));
+    }
+
+    /**
+     * Deterministic incident-commander policy: identify the incident, inspect logs, deploys and
+     * runbooks, roll back the suspect deployment (the workflow approval-gates that call), verify
+     * service health, then return a structured postmortem. Any tool failure or human denial ends
+     * with a schema-valid "blocked" mitigation instead of inventing a successful remediation.
+     */
+    private AgentModelResponse completeIncident(AgentModelRequest request) {
+        List<AgentMessage> messages = request.messages();
+        List<String> available = request.tools().stream().map(ToolDefinition::name).toList();
+        String incidentId = firstMatch(INCIDENT_ID, joinText(messages), "INC-0000");
+        String nextCallId = "call-" + (countToolCalls(messages) + 1);
+
+        AgentMessage incidentResult = lastToolResult(messages, "get_incident");
+        if (available.contains("get_incident") && incidentResult == null) {
+            return toolCall(request, nextCallId, "get_incident", mapOf("incidentId", incidentId));
+        }
+        if (incidentResult != null && isFailure(incidentResult.content())) {
+            return incidentFinal(request, incidentId, "unknown", "medium", "incident lookup failed",
+                    "none", "", "blocked", "", "Could not load incident " + incidentId + ": "
+                            + failureMessage(incidentResult.content()) + " No changes were made.");
+        }
+        String service = firstMatch(SERVICE, incidentResult == null ? "" : incidentResult.content(), "unknown-service");
+        String severity = firstMatch(SEVERITY, incidentResult == null ? "" : incidentResult.content(), "medium");
+
+        AgentMessage logsResult = lastToolResult(messages, "query_logs");
+        if (available.contains("query_logs") && logsResult == null) {
+            return toolCall(request, nextCallId, "query_logs", mapOf("incidentId", incidentId));
+        }
+        if (logsResult != null && isFailure(logsResult.content())) {
+            return incidentFinal(request, incidentId, service, severity, "log inspection failed",
+                    "none", "", "blocked", "", "Could not inspect logs for " + incidentId + ": "
+                            + failureMessage(logsResult.content()) + " No changes were made.");
+        }
+        String rootCause = firstMatch(ERROR_SIGNATURE, logsResult == null ? "" : logsResult.content(), "unknown error");
+
+        AgentMessage deploysResult = lastToolResult(messages, "get_recent_deploys");
+        if (available.contains("get_recent_deploys") && deploysResult == null) {
+            return toolCall(request, nextCallId, "get_recent_deploys", mapOf("service", service));
+        }
+        if (deploysResult != null && isFailure(deploysResult.content())) {
+            return incidentFinal(request, incidentId, service, severity, rootCause,
+                    "none", "", "blocked", "", "Could not inspect recent deploys for " + service + ": "
+                            + failureMessage(deploysResult.content()) + " No changes were made.");
+        }
+        String suspectVersion = firstMatch(SUSPECT_VERSION, deploysResult == null ? "" : deploysResult.content(), "");
+        String targetVersion = previousVersion(deploysResult == null ? "" : deploysResult.content(), suspectVersion);
+
+        AgentMessage runbooksResult = lastToolResult(messages, "search_runbooks");
+        if (available.contains("search_runbooks") && runbooksResult == null) {
+            return toolCall(request, nextCallId, "search_runbooks", mapOf("service", service));
+        }
+
+        if (!available.contains("rollback_deployment") || targetVersion.isBlank()) {
+            return incidentFinal(request, incidentId, service, severity, rootCause,
+                    "none", "", "blocked", "", "Diagnosed " + rootCause + " on " + service
+                            + " (suspect deploy " + suspectVersion + "), but no rollback tool or previous version was available. No changes were made.");
+        }
+
+        AgentMessage rollbackResult = lastToolResult(messages, "rollback_deployment");
+        if (rollbackResult == null) {
+            String reason = truncate("Rollback " + service + " from " + suspectVersion + " to " + targetVersion
+                    + " after " + rootCause, 180);
+            return toolCall(request, nextCallId, "rollback_deployment", mapOf(
+                    "incidentId", incidentId, "service", service, "targetVersion", targetVersion, "reason", reason));
+        }
+        if (isFailure(rollbackResult.content())) {
+            String failure = failureMessage(rollbackResult.content());
+            return incidentFinal(request, incidentId, service, severity, rootCause,
+                    "rollback_deployment", targetVersion, "blocked", "",
+                    "Rollback of " + service + " to " + targetVersion + " was not executed: " + failure
+                            + " No changes were made; the incident remains under investigation.");
+        }
+        String remediationId = firstMatch(REMEDIATION_ID, rollbackResult.content(), "");
+
+        AgentMessage healthResult = lastToolResult(messages, "check_service_health");
+        if (available.contains("check_service_health") && healthResult == null) {
+            return toolCall(request, nextCallId, "check_service_health", mapOf("service", service));
+        }
+        String health = healthResult == null || isFailure(healthResult.content())
+                ? "not verified" : firstMatch(STATUS, healthResult.content(), "unknown");
+        return incidentFinal(request, incidentId, service, severity, rootCause,
+                "rollback_deployment", targetVersion, "completed", remediationId,
+                "Correlated " + rootCause + " with deploy " + suspectVersion + ". Rolled " + service
+                        + " back to " + targetVersion + (remediationId.isBlank() ? "" : " (" + remediationId + ")")
+                        + "; service health is " + health + ".");
+    }
+
+    private AgentModelResponse toolCall(AgentModelRequest request, String id, String toolName, Map<String, Object> args) {
+        return response(request, AgentMessage.assistantToolCalls("", List.of(new ToolCall(id, toolName, args))));
+    }
+
+    private AgentModelResponse incidentFinal(AgentModelRequest request, String incidentId, String service, String severity,
+                                             String rootCause, String action, String targetVersion, String status,
+                                             String remediationId, String summary) {
+        Map<String, Object> mitigation = new LinkedHashMap<>();
+        mitigation.put("action", action);
+        mitigation.put("targetVersion", targetVersion);
+        mitigation.put("status", status);
+        mitigation.put("remediationId", remediationId);
+        Map<String, Object> output = new LinkedHashMap<>();
+        output.put("incidentId", incidentId);
+        output.put("service", service);
+        output.put("severity", severity);
+        output.put("rootCause", rootCause);
+        output.put("mitigation", mitigation);
+        output.put("summary", summary);
+        return response(request, AgentMessage.assistant(json.write(output)));
+    }
+
+    private static String previousVersion(String deploysJson, String suspectVersion) {
+        Matcher matcher = VERSION.matcher(deploysJson == null ? "" : deploysJson);
+        while (matcher.find()) {
+            String version = matcher.group(1);
+            if (!version.equals(suspectVersion)) {
+                return version;
+            }
+        }
+        return "";
+    }
+
+    private static Map<String, Object> mapOf(Object... keyValues) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        for (int i = 0; i + 1 < keyValues.length; i += 2) {
+            map.put(String.valueOf(keyValues[i]), keyValues[i + 1]);
+        }
+        return map;
+    }
+
+    private static String truncate(String text, int max) {
+        return text.length() <= max ? text : text.substring(0, max);
     }
 
     private String lastUserText(List<AgentMessage> messages) {
