@@ -238,11 +238,12 @@ JSON definitions use `"type": "agent"` and an `agent` block with the same fields
 
 | `AgentConfig` field | Default | Meaning / validation |
 |---|---|---|
+| `profile` | none | Optional name of a reusable `agent_profiles` entry. `WorkflowService` merges the profile with this config at registration (non-null inline fields win; lists/maps such as `tools`, `toolApprovals` and `outputSchema` are replaced as a whole) and snapshots the resolved config with `profile = null`. Name pattern `[a-z0-9][a-z0-9-]{1,63}` |
 | `model` | `weft.llm.default-model` | Model name passed to the adapter |
-| `system`, `prompt` | - | Templates rendered with the run root (`input`, `steps`, `run`, `attempt`, `baseUrl`); `prompt` required |
+| `system`, `prompt` | - | Templates rendered with the run root (`input`, `steps`, `run`, `attempt`, `baseUrl`); `prompt` required after profile resolution (a profile may omit it and the step supplies it) |
 | `temperature` | `0.0` | 0-2 |
 | `maxTokens` | `512` | 1-16384 per model turn |
-| `tools` | `[]` | Explicit allowlist of registered tool names (max 24, unique, must exist at registration). Only these definitions are exposed to the model |
+| `tools` | `[]` | Explicit allowlist of registered tool names (max 24, unique, must exist at registration). Only these definitions are exposed to the model. Unset when a profile can provide it |
 | `maxTurns` | `8` | 1-32 model round trips |
 | `maxToolCalls` | `16` | 0-128 tool calls requested across the step |
 | `maxTotalTokens` | unlimited | Optional cap on summed prompt+completion tokens |
@@ -302,6 +303,39 @@ JSON definitions use `"type": "agent"` and an `agent` block with the same fields
 `agent.tool_call.denied_fed_back`, `agent.tool_call.expired_fed_back`, `agent.completed`,
 `agent.guardrail.triggered`, `agent.budget_exceeded`, `agent.loop_stopped`.
 
+### Reusable agent profiles
+
+Agent configuration is often shared by several workflows: the same model, system prompt, tool allowlist, budgets
+and per-tool approval policy, while the user prompt differs per step. An **agent profile** stores that shared
+`AgentConfig` fragment in `agent_profiles` (Flyway `V4__agent_profiles.sql`: `name`, `description`, `config` JSONB,
+`version`, timestamps).
+
+```java
+// Java DSL: use a profile and supply the per-step prompt (step fields override profile fields)
+.step("resolve", s -> s.agent(a -> a.profile("refund-policy")
+        .prompt("Order: {{ input.orderId }} | Amount: {{ input.amount }} | {{ input.message }}")))
+// or the shorthand (prompt and everything else must then come from the profile):
+.step("resolve", s -> s.agentProfile("refund-policy"))
+```
+
+```json
+{"key":"resolve","type":"agent",
+ "agent":{"profile":"refund-policy","prompt":"Order: {{ input.orderId }} | {{ input.message }}"}}
+```
+
+- **Resolution and snapshotting:** `WorkflowService.register` / `registerFromJson` / `registerIfChanged` resolve
+  `agent.profile` before validation. Every non-null inline field wins; null fields inherit from the profile;
+  `tools`, `toolApprovals` and `outputSchema` are replaced as a whole when set inline. The resolved config is what
+  gets validated, stored, and snapshotted into each run (with `profile = null`). Editing or deleting a profile
+  therefore never changes an already-registered workflow or in-flight run; re-register the workflow to pick up the
+  new version.
+- **Errors:** `UNKNOWN_AGENT_PROFILE` (unknown name at workflow registration, 400), `AGENT_PROFILE_UNAVAILABLE`
+  (profile storage not configured), `INVALID_AGENT_PROFILE` (invalid name/description/config on save, 400 - tool
+  names, budgets, output schema and approval policies are validated with the same `WorkflowValidator` rules),
+  `AGENT_PROFILE_NOT_FOUND` (404 on GET/DELETE).
+- **Ownership:** profiles are managed in the `agent_profiles` table, usually edited from the `/weft/` dashboard's
+  **Agent profiles** section or the CRUD API below; writes are ADMIN-only in the security starter.
+
 ### Auto-configuration and overriding
 
 Registered through `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`; nothing in
@@ -310,7 +344,7 @@ work.
 
 | Auto-configuration | Condition | Beans |
 |---|---|---|
-| `WeftAutoConfiguration` (`before = TaskSchedulingAutoConfiguration`) | `@ConditionalOnClass({JdbcClient, PlatformTransactionManager, MeterRegistry})`, `weft.enabled=true` (missing = true); `@EnableConfigurationProperties(WeftProperties)`, `@EnableScheduling` | `Clock`; `stepExecutor` (virtual threads, `@Bean(name="stepExecutor", destroyMethod="close")`); `HttpClient`; `taskScheduler`; `JsonCodec`; `Expressions`; `ToolRegistry`; `ToolExecutor`; `AgentToolScanner`; `WorkflowStore`; `WorkflowValidator`; `WorkflowService`; `WorkflowRegistrar`; `RunStore`; `StepStore`; `AttemptStore`; `EventStore`; `ApprovalDecisionStore`; `AgentStateStore`; `AgentToolCallStore`; `AgentToolDecisionStore`; `MockAgentModel` or `OpenAiCompatibleToolCallingModel` (`ToolCallingModel`); `AgentPersistenceService`; `RunViewFactory`; `WeftMetrics`; `Advancer`; `StepLifecycleService`; `AgentLoopExecutor`; `RunService`; `ApprovalService`; `LlmPricing`; `MockLlmProvider` or `OpenAiCompatibleLlmProvider`; `LlmExecutor`; `HttpExecutor`; `WorkerLoop`. `WeftMetrics` takes `ObjectProvider<MeterRegistry>` and falls back to an in-process `SimpleMeterRegistry` when the app has no registry bean. |
+| `WeftAutoConfiguration` (`before = TaskSchedulingAutoConfiguration`) | `@ConditionalOnClass({JdbcClient, PlatformTransactionManager, MeterRegistry})`, `weft.enabled=true` (missing = true); `@EnableConfigurationProperties(WeftProperties)`, `@EnableScheduling` | `Clock`; `stepExecutor` (virtual threads, `@Bean(name="stepExecutor", destroyMethod="close")`); `HttpClient`; `taskScheduler`; `JsonCodec`; `Expressions`; `ToolRegistry`; `ToolExecutor`; `AgentToolScanner`; `AgentProfileStore`; `AgentProfileService`; `WorkflowStore`; `WorkflowValidator`; `WorkflowService`; `WorkflowRegistrar`; `RunStore`; `StepStore`; `AttemptStore`; `EventStore`; `ApprovalDecisionStore`; `AgentStateStore`; `AgentToolCallStore`; `AgentToolDecisionStore`; `MockAgentModel` or `OpenAiCompatibleToolCallingModel` (`ToolCallingModel`); `AgentPersistenceService`; `RunViewFactory`; `WeftMetrics`; `Advancer`; `StepLifecycleService`; `AgentLoopExecutor`; `RunService`; `ApprovalService`; `LlmPricing`; `MockLlmProvider` or `OpenAiCompatibleLlmProvider`; `LlmExecutor`; `HttpExecutor`; `WorkerLoop`. `WeftMetrics` takes `ObjectProvider<MeterRegistry>` and falls back to an in-process `SimpleMeterRegistry` when the app has no registry bean. |
 | `WeftSecurityAutoConfiguration` (`weft-spring-security-starter`; `after = WeftAutoConfiguration`, `before = {WeftWebAutoConfiguration, SecurityAutoConfiguration}`) | servlet web app; `SecurityFilterChain` + `HttpSecurity` on classpath; `RunService` bean present; `weft.security.enabled=true` (missing = true) | `SecurityContextPrincipalResolver` (a `PrincipalResolver`), `SecurityFilterChain` (stateless, CSRF off, JSON 401/403, endpoint role rules, `httpBasic` in `mode=basic` or `oauth2ResourceServer().jwt(...)` in `mode=jwt`); backs off if the app defines its own chain/resolver |
 | `WeftWebAutoConfiguration` (`after = WeftAutoConfiguration`) | servlet web app, `DispatcherServlet` + `JdbcClient` on classpath, `RunService` bean present, `weft.http.enabled=true` (missing = true) | `PrincipalResolver` default (returns null — unsecured mode), `RunController`, `WorkflowController`, `StatsController`, `ApiExceptionHandler`, `RequestIdFilter`, `WeftWebConfig` |
 | `WeftAopAutoConfiguration` (`after = WeftAutoConfiguration`) | `Aspect`, `@EnableAspectJAutoProxy`, `MeterRegistry` on classpath, `ToolRegistry` bean present, `weft.aop.enabled=true` (missing = true) | `@EnableAspectJAutoProxy(proxyTargetClass = true)` + `AgentToolAspect` (uses the registry, or a fallback `SimpleMeterRegistry` when none exists) |
@@ -404,6 +438,9 @@ Two alternatives are supported; pick one.
 | `/weft`, `/weft/**` | public (bundled generic operations dashboard static assets; its API calls are authenticated normally) |
 | `/api/demo/**` | public — the demo's stand-in CRM/refunds services are called by Java tools without user context; put real upstream services behind their own service auth |
 | `POST /api/workflows` | `ROLE_ADMIN` (`weft.security.admin-role`) |
+| `POST /api/agent-profiles`, `POST/PUT/DELETE /api/agent-profiles/**` | `ROLE_ADMIN` (`weft.security.admin-role`) - profile writes |
+| `GET /api/config` | `ROLE_ADMIN` (`weft.security.admin-role`) - read-only effective configuration, secrets masked |
+| `GET /api/tools`, `GET /api/agent-profiles` | any authenticated API user (tool catalog and profile reads) |
 | `POST /api/runs` | `ROLE_RUNNER` or `ROLE_ADMIN` (`weft.security.runner-role`) |
 | `POST /api/runs/*/retry` | `ROLE_ADMIN` (`weft.security.admin-role`) — manual retry is an operator action |
 | other `/api/**` (run reads, stats, decisions, workflow reads) | any authenticated principal; approval decisions additionally enforce the step's roles and SoD inside `ApprovalService` |
@@ -451,12 +488,14 @@ JWT-secured APIs). There is no server-side dashboard state; disable the API with
 dashboard has nothing to talk to (and its `/weft` redirect is not registered).
 
 - **Coverage:** `/api/stats` KPI cards (including every numeric `StatsExtension` field, discovered dynamically);
-  workflow list + step chains; workflow JSON inspector/editor with `POST /api/workflows` register/update and a
-  template; generic run submission (`workflow`, JSON input, optional `Idempotency-Key`, `Idempotency-Replayed`
-  handling); run list with status filters, text search and limit; run inspector with input, step timeline, type /
-  status / attempt chips, outputs, errors, LLM usage, attempts, approval policy (`roles`, quorum,
-  `separationOfDuties`, timeout), votes, comment + approve/reject; `POST .../retry` for `FAILED` runs; audit log
-  and raw run JSON.
+  workflow list + step chains; **visual workflow builder** (steps, LLM/HTTP/approval/tool/agent fields, tool picker
+  from `GET /api/tools`, agent profile picker, output schema JSON, per-tool approval rows) with a JSON tab and
+  `POST /api/workflows` register/update + template; **Agent profiles** panel (list, create/edit/delete JSON config
+  via `/api/agent-profiles`); generic run submission (`workflow`, JSON input, optional `Idempotency-Key`,
+  `Idempotency-Replayed` handling); run list with status filters, text search and limit; run inspector with input,
+  step timeline, type / status / attempt chips, outputs, errors, LLM usage, agent timeline, attempts, approval policy
+  (`roles`, quorum, `separationOfDuties`, timeout), votes, comment + approve/reject; `POST .../retry` for `FAILED`
+  runs; audit log and raw run JSON; read-only **Config** drawer from `GET /api/config` (ADMIN).
 - **Sign-in modes:** HTTP Basic (username/password), Bearer token (`Authorization: Bearer …`; JWT mode), or
   legacy API key (`X-API-Key`). On load it probes `GET /api/stats`; open APIs connect automatically, protected APIs
   show the sign-in dialog. Saved credentials/tokens go to `localStorage` when **Remember in this browser** is
@@ -464,9 +503,10 @@ dashboard has nothing to talk to (and its `/weft` redirect is not registered).
 - **Customization:** all in the Customize drawer and persisted in `localStorage["weft.dashboard.config.v1"]` per
   browser: dashboard title, accent theme (`emerald`/`blue`/`violet`/`amber`), density (`comfortable`/`compact`),
   auto-refresh interval (`0`, `1s`, `2s`, `5s`, `10s`, `30s`), show/hide KPI strip, show/hide each panel (Submit a
-  run, Workflows, Runs, Run inspector — the grid reflows and shows a hint if all are hidden), and show/hide/reorder
-  every KPI card (up/down). Reset to defaults restores the initial layout. Last input JSON per workflow is kept in
-  `localStorage["weft.dashboard.inputs.v1"]`.
+  run, Workflows, Runs, Run inspector - the grid reflows and shows a hint if all are hidden), and show/hide/reorder
+  every KPI card (up/down). Reset to defaults restores the initial layout. **Export** downloads the settings as
+  `weft-dashboard-config.json`; **Import** merges a previously exported file back (validated/merged with defaults).
+  Last input JSON per workflow is kept in `localStorage["weft.dashboard.inputs.v1"]`.
 - **Role behavior:** the UI does not hide actions by role (JWT/Basic roles are not assumed to be known client
   side); `retry` and workflow registration call the API and show its `403 FORBIDDEN` error if the principal lacks
   ADMIN. The demo dashboard at `/` links to `/weft/` via **Ops console**.
@@ -491,6 +531,38 @@ curl -s -X POST localhost:8088/api/workflows -H 'Content-Type: application/json'
 
 List definitions, or fetch one by name (`404 WORKFLOW_NOT_FOUND` if absent). Workflows defined as Java beans are
 included because the starter publishes them to the same store.
+
+#### `GET /api/tools`
+
+Live tool catalog for builders and operators: an array of `{name, description, typedArguments, inputSchema}`
+(sorted by name) from the application's `ToolRegistry`. `inputSchema` is the JSON Schema the agent loop sends to
+the model. Any authenticated API user may read it; no handler code is exposed.
+
+#### `GET /api/agent-profiles`, `GET /api/agent-profiles/{name}`
+
+List reusable agent profiles (`name`, `description`, `config`, `version`, `createdAt`, `updatedAt`) or fetch one
+(`404 AGENT_PROFILE_NOT_FOUND`). Any authenticated API user may read them.
+
+#### `POST /api/agent-profiles`
+
+Create or update (bump version) a profile. **ADMIN only** in the security starter. Body:
+`{"name":"refund-policy","description":"...","config":{ ...AgentConfig fields... }}`. `config.prompt` may be
+omitted (the workflow step supplies it). Invalid name/description/config returns
+`400 INVALID_AGENT_PROFILE` with the validator message. Returns `201` with the stored profile and version.
+
+#### `DELETE /api/agent-profiles/{name}`
+
+Delete a profile (**ADMIN only**); `204` on success, `404 AGENT_PROFILE_NOT_FOUND` if absent. Registered workflows
+keep their resolved snapshot and continue to work.
+
+#### `GET /api/config`
+
+Read-only effective configuration (**ADMIN only** in the security starter): `baseUrl`, `apiKeyConfigured`,
+`engine` (`enabled`, `httpEnabled`, `aopEnabled`), `worker` (`enabled`, `concurrency`, poll/heartbeat/lease/reaper
+intervals), `llm` (`provider`, `baseUrl`, `defaultModel`, `timeoutSeconds`, `apiKeyConfigured`, input/output
+pricing), `security` (`enabled`, `mode`) and `notes`. Secrets are never returned - only booleans such as
+`apiKeyConfigured`. Values are bound at startup; change them with environment variables / `application.yml` and
+restart.
 
 #### JSON definition format
 
@@ -558,7 +630,7 @@ optional), and a config block for a different type is rejected.
 | `http` | required for `http` steps; `url` starts with `http://`, `https://` or a `{{ … }}` placeholder; `method` one of GET/POST/PUT/PATCH/DELETE (default GET); `timeoutSeconds` 1–30 (default 10); header names `[A-Za-z0-9-]{1,64}` |
 | `approval` | optional for `approval` steps; `timeoutSeconds` 1–2592000 (default 3600); `description` is a template rendered when the step parks; when omitted the prompt is `Approve step '<label>'?`; `approverRoles` optional (≤ 10 role names `[A-Za-z][A-Za-z0-9_-]{0,47}`, unique ignoring case; empty = any authenticated approver); `requiredApprovals` 1–10 (default 1); `separationOfDuties` boolean (default false) |
 | `tool` | required for `tool` steps; `name` optional (defaults to the step `key`), must match `[A-Za-z][A-Za-z0-9_.-]{0,63}` and exist in the running `ToolRegistry` at registration time |
-| `agent` | required for `agent` steps; `prompt` required; `temperature` 0-2 (default 0); `maxTokens` 1-16384 (default 512); `tools` unique registered tool names (max 24); `maxTurns` 1-32 (default 8); `maxToolCalls` 0-128 (default 16); `maxTotalTokens` >= 1; `maxCostMicros` >= 0; `maxIdenticalToolCalls` 1-10 (default 2); `outputSchema` non-empty JSON object schema; `toolApprovals` keys `"*"` or tools listed in `tools`, values validated like `approval` (timeout, description template, roles, `requiredApprovals`, SoD) |
+| `agent` | required for `agent` steps; `profile` optional name of a stored agent profile (resolved and snapshotted at registration; inline fields override, `prompt` required after merge); `prompt` required (unless a profile supplies it); `temperature` 0-2 (default 0); `maxTokens` 1-16384 (default 512); `tools` unique registered tool names (max 24); `maxTurns` 1-32 (default 8); `maxToolCalls` 0-128 (default 16); `maxTotalTokens` >= 1; `maxCostMicros` >= 0; `maxIdenticalToolCalls` 1-10 (default 2); `outputSchema` non-empty JSON object schema; `toolApprovals` keys `"*"` or tools listed in `tools`, values validated like `approval` (timeout, description template, roles, `requiredApprovals`, SoD) |
 
 **Templates and expressions**
 

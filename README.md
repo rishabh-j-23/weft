@@ -5,7 +5,7 @@
 **A durable execution framework for AI agents - crash-safe workflows in Java 21 + Spring Boot + PostgreSQL.**
 
 > **Proof at a glance:** durable `agent` step with a persisted tool-calling loop, per-tool-call human approvals and
-> guardrails · **160 tests, 0 failures** (unit + auto-config + Testcontainers crash matrix + two-instance takeover)
+> guardrails · **163 tests, 0 failures** (unit + auto-config + Testcontainers crash matrix + two-instance takeover)
 > · **30/30** agent scenarios correct vs **29/30** for the fixed workflow · live kill/restart while parked at a
 > tool-call approval resumes and issues exactly one refund · [benchmarks](docs/BENCHMARKS.md) ·
 > [2-minute demo script](docs/DEMO.md) · [deploy guide](docs/DEPLOY.md)
@@ -95,15 +95,37 @@ HTTP Basic, Bearer/JWT tokens, the legacy API key, or open/unsecured apps.
   final output, each durable tool call (arguments, idempotency key, status, approval prompt/votes/decider, result or
   error) and the persisted transcript.
 - **Manage failures:** retry the failed step of a `FAILED` run (ADMIN) right from the inspector.
-- **Manage workflows:** inspect definitions, JSON editor to register/update a workflow version, start from a
-  template.
+- **Manage workflows (visual builder + JSON):** edit any definition in a **visual builder** - steps with
+  when/retry conditions, type-specific forms for LLM/HTTP/approval/tool/agent, a tool picker backed by
+  `GET /api/tools` (names, descriptions, JSON Schema), agent profile picker, output schema JSON, per-tool approval
+  rows, add/remove/reorder steps - while the **JSON** tab remains one click away for full control. Register/update
+  publishes a new version through `POST /api/workflows`; a template starts a new workflow.
+- **Reusable agent profiles:** a **profiles** section lists, creates, edits and deletes config presets
+  (`/api/agent-profiles`, ADMIN writes). Agent steps reference a profile and inherit its model, prompts, tool
+  allowlist, budgets and per-tool approvals, overriding any field inline; the resolved config is snapshotted at
+  registration. Validation errors are shown inline before/after saving.
+- **Read-only effective config:** a **Config** drawer (`GET /api/config`, ADMIN) shows the worker, LLM provider,
+  engine flags and security mode bound at startup with API keys masked, so you know what is deployed without
+  reading env files.
 - **Customize everything:** show/hide/reorder KPI cards (core stats + any `StatsExtension` fields such as
   `refundsInLedger`), show/hide panels with automatic layout reflow, title, accent theme (emerald/blue/violet/amber),
-  density, auto-refresh interval — persisted per browser in `localStorage`, reset to defaults anytime.
+  density, auto-refresh interval - persisted per browser in `localStorage`, reset to defaults anytime, and
+  **exported/imported** as a `weft-dashboard-config.json` file to share a setup across browsers.
 
 ![Generic weft operations dashboard](docs/screenshots/05-control-room.png)
 
 ![Dashboard customization drawer](docs/screenshots/06-control-room-customized.png)
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/10-workflow-builder.png" alt="Visual workflow builder editing the support-agent workflow: step cards, agent profile picker, tool allowlist chips, budgets, output schema and per-tool approval rows"></td>
+<td width="50%"><img src="docs/screenshots/11-agent-profiles.png" alt="Agent profiles panel: reusable refund-policy config listed and editable as JSON"></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/screenshots/12-effective-config.png" alt="Read-only effective configuration drawer showing engine, worker, LLM provider and security settings with masked secrets"></td>
+<td width="50%"></td>
+</tr>
+</table>
 
 ![Provisioned Grafana dashboard](docs/screenshots/04-grafana.png)
 
@@ -370,14 +392,14 @@ flowchart LR
 
 | Capability | How |
 |---|---|
-| **Durable queue & state** | Flyway migrations in `weft-core` (`V1` engine schema, `V2` approval authorization, `V3` durable agent state); `runs`, `step_runs`, `step_attempts`, `run_events`, `approval_decisions`, `agent_state`, `agent_tool_calls`, `agent_tool_decisions`, `workflows`, plus demo `demo_refunds`. Claiming uses `FOR UPDATE SKIP LOCKED` against partial indexes. |
+| **Durable queue & state** | Flyway migrations in `weft-core` (`V1` engine schema, `V2` approval authorization, `V3` durable agent state, `V4` reusable agent profiles); `runs`, `step_runs`, `step_attempts`, `run_events`, `approval_decisions`, `agent_state`, `agent_tool_calls`, `agent_tool_decisions`, `agent_profiles`, `workflows`, plus demo `demo_refunds`. Claiming uses `FOR UPDATE SKIP LOCKED` against partial indexes. |
 | **Durable agent loop (`agent` step)** | Persisted, resumable tool-calling loop: transcript + usage in `agent_state`, each model-requested call in `agent_tool_calls` with idempotency key `<runId>:<stepKey>:<toolCallId>` before execution. Typed argument JSON Schema from `@ToolParam`; output schema validation; `maxTurns` / `maxToolCalls` / token / cost / loop-detection guardrails; tool errors, invalid arguments and human denials fed back to the model. Lease replay re-executes a `RUNNING` call with the same key (verified: 1 side effect for 2 invocations). |
 | **Dynamic tool-call approvals** | `toolApproval` policies reuse `ApprovalConfig` (roles, distinct-approver quorum, separation of duties, timeout) per tool or `"*"`; agents park in `WAITING_APPROVAL` mid-loop, decisions requeue the step, denials/timeouts become tool messages instead of failing the run. |
 | **At-least-once steps, crash recovery** | Leases with heartbeat. An expired lease is re-queued by a reaper; **attempt number + lease owner** fence out stale workers that wake up late. Verified with a two-instance integration test and a container killed mid-step. |
 | **Retries with exponential backoff + jitter** | Per-step policy (`maxAttempts`, `initialDelayMs`, `multiplier`, `maxDelayMs`); only transient errors retry. Delays are persisted as `scheduled_at`. |
 | **Durable human approval + policy** | `approval` steps park the run (`WAITING_APPROVAL`) with no lease/worker; eligible roles, quorum of distinct approvers, separation of duties, rejection veto, timeout, and per-vote audit (`approval_decisions`). |
 | **Operator retry of failed steps** | `POST /api/runs/{runId}/retry` (ADMIN) re-queues the `FAILED` step of a `FAILED` run with a fresh attempt budget while keeping the attempt counter (fencing token) and committed prior outputs; failed approval steps restart a fresh decision round. Records `step.retry_requested` and `weft_steps_manual_retries_total`. |
-| **Customizable operations dashboard** | Bundled at `/weft/` by the boot starter (static HTML/CSS/JS, zero dependencies, API-only): manage runs, approvals, retries, workflows, stats/extensions, audit/LLM usage; customize KPI cards (show/hide/reorder), panels, title, accent, density, refresh interval; works with Basic, JWT bearer, API key or open APIs. |
+| **Customizable operations dashboard** | Bundled at `/weft/` by the boot starter (static HTML/CSS/JS, zero dependencies, API-only): manage runs, approvals, retries, workflows (**visual builder** with tool/profile pickers + JSON tab), reusable **agent profiles**, read-only effective **Config** drawer, stats/extensions, audit/LLM/agent timelines; customize KPI cards (show/hide/reorder), panels, title, accent, density, refresh interval plus **export/import** settings JSON; works with Basic, JWT bearer, API key or open APIs. |
 | **Java workflow DSL** | `Workflow.named(...).step("key", s -> s.llm(...) / .http(...) / .approval(...).approvers(...).requiredApprovals(...).separationOfDuties(true) / .tool(...))` builds the same validated, snapshotted `WorkflowDefinition` as JSON. |
 | **Typed Java tools + AOP** | `@AgentTool` methods receive either a `StepContext` (classic tools) or a typed record/POJO plus optional `StepContext` (agent tools); `ToolSchemaGenerator` emits JSON Schema and `ToolRegistry` stores name/description/schema/invoker. `AgentToolAspect` adds `weft.tool_*` counters/timers and timing logs around the proxy call. |
 | **Spring Security integration** | Optional `weft-spring-security-starter`: stateless Basic or OAuth2/JWT, JSON 401/403 envelopes, endpoint role gates, `PrincipalResolver`; approval roles/SoD are enforced inside `ApprovalService`, not just at the URL. |
@@ -474,18 +496,19 @@ SQL-simulated crash window, not a live kill between the remote call and commit. 
 
 ## Tests
 
-**160 tests in the weft reactor, 0 failures** (`./mvnw test`), plus **4 integration tests** in the separate
+**163 tests in the weft reactor, 0 failures** (`./mvnw test`), plus **4 integration tests** in the separate
 consumer app. Weft integration tests start a real PostgreSQL 16 container with Testcontainers (same
 `postgres:16-alpine` image as Compose); `MultiInstanceIT` starts **two complete application contexts** against one
 database, and `JwtSecurityIT` runs an embedded JWKS endpoint and real RS256 tokens through the OAuth2 resource
 server filter chain.
 
-- **`weft-core` (72 unit tests):**
+- **`weft-core` (74 unit tests):**
   - `WorkflowValidatorTest` (15): strict JSON schema, unknown fields, duplicate keys, step-type configs, retry
     bounds, template/condition validation, tool steps must reference a registered handler, approval-policy fields
     (role names, duplicates, limits, legacy defaults).
-  - `AgentWorkflowTest` (7): agent DSL build, strict JSON round trip, unknown-tool rejection, limits/budgets,
-    output-schema and per-tool approval-policy validation, legacy step behaviour unchanged.
+  - `AgentWorkflowTest` (9): agent DSL build, strict JSON round-trip, unknown-tool rejection, limits/budgets,
+    output-schema and per-tool approval-policy validation, profile merge semantics (inline overrides, whole-list
+    replacement), profile name validation, legacy step behaviour unchanged.
   - `ToolSchemaTest` (5): JSON Schema generation from records (required/optional, enums, arrays, numeric/string
     bounds), validator violations (`anyOf`/`additionalProperties`/patterns), typed `ToolDefinition` registry and
     context-only compatibility view.
@@ -521,7 +544,12 @@ server filter chain.
   - `WeftJwtAuthenticationConverterTest` (3): `roles`/`groups`/`scope`/`scp` claims become `ROLE_*` authorities;
     space-separated and array claims; preferred-username fallback.
   - `SecurityContextPrincipalResolverTest` (2): authenticated principal mapping, anonymous/missing → null.
-- **`weft-demo` (54 integration tests with real PostgreSQL):**
+- **`weft-demo` (55 integration tests with real PostgreSQL):**
+  - `AgentProfileIT` (1): dashboard configuration APIs over HTTP - `GET /api/tools` catalog with JSON Schema,
+    `GET /api/config` ADMIN-only/masked values, agent profile CRUD (403 for non-admin, validation errors, version
+    bump on update), workflow registration with `agent.profile` resolving and snapshotting the merged config
+    (`profile` cleared), `UNKNOWN_AGENT_PROFILE` rejection, end-to-end run of a profile-backed agent (two-person
+    approval -> one refund), and profile edits not mutating already-registered workflows.
   - `AgentEngineIT` (13): deterministic durable-agent tests with a scripted `ToolCallingModel` and the worker
     disabled - a `RUNNING` tool call reclaimed after lease expiry re-executes with the same idempotency key (2 tool
     invocations, 1 ledger side effect), external approval parks/resumes, expired approval is fed back, `maxTurns`
@@ -764,7 +792,8 @@ This is a focused framework + demo, not a platform. Things it deliberately does 
   the Grafana queries with `or vector(0)`; engine attempt/retry/skip/vote/decision/retry counters are pre-registered
   at 0). Histograms for steps or approval wait still show "No data" until the first observation.
 - **Dashboard customization is browser-local** — the `/weft/` dashboard has no server-side saved views, user
-  profiles, or role-aware UI hiding; preferences live in `localStorage` and admin actions are enforced by the API
+  profiles, or role-aware UI hiding; preferences live in `localStorage` (use Export/Import JSON to move them between
+  browsers) and admin actions are enforced by the API
   (a non-admin sees a Forbidden error). "Remember in this browser" stores Basic credentials or bearer tokens in
   browser storage; leave it unchecked for session-only storage, or use the demo's local accounts only. There is
   still no user/role administration UI or workflow delete (the API has no delete endpoint; register a new version
@@ -775,7 +804,7 @@ This is a focused framework + demo, not a platform. Things it deliberately does 
 ```
 pom.xml                         Maven parent (packaging pom), modules below
 .github/workflows/              ci.yml (verify + Testcontainers tests + Docker build), publish.yml (GitHub Packages)
-weft-core/                      engine + workflow model/DSL + approval authorization + tool SPI + agent loop + Flyway V1/V2/V3
+weft-core/                      engine + workflow model/DSL + approval authorization + tool SPI + agent loop + Flyway V1-V4
   src/main/java/dev/weft/
     agent/                      AgentLoopExecutor (durable tool-calling loop), AgentPersistenceService (fenced
                                 transcript/tool writes), AgentStateStore, AgentToolCallStore, AgentToolDecisionStore,
@@ -790,21 +819,21 @@ weft-core/                      engine + workflow model/DSL + approval authoriza
     run/                        RunService (submit, idempotency, manual retry), ApprovalService (role/quorum/SoD),
                                 ApprovalDecisionStore, stores (RunStore, StepStore, AttemptStore, EventStore),
                                 RunViewFactory, RunViews
-    workflow/                   WorkflowDefinition/StepDefinition/configs, WorkflowValidator, WorkflowStore,
-                                WorkflowService
-    workflow/dsl/               Workflow, StepBuilder — the Java DSL
+    workflow/                   WorkflowDefinition/StepDefinition/configs, AgentProfile/Store/Service (V4 reusable
+                                profiles), WorkflowValidator, WorkflowStore, WorkflowService (profile resolution)
+    workflow/dsl/               Workflow, StepBuilder - the Java DSL
     tool/                       StepContext, StepHandler, ToolRegistry, ToolExecutor, ToolException, ToolDefinition,
                                 ToolParam, ToolSchemaGenerator, JsonSchemaValidator
-  src/main/resources/db/migration/V1__init.sql, V2__approval_authorization.sql, V3__agent_steps.sql
+  src/main/resources/db/migration/V1__init.sql, V2__approval_authorization.sql, V3__agent_steps.sql, V4__agent_profiles.sql
 weft-spring-boot-starter/       auto-configuration + optional HTTP API + @AgentTool AOP + ops dashboard (library jar)
   src/main/java/dev/weft/
     autoconfigure/              WeftAutoConfiguration, WeftWebAutoConfiguration, WeftAopAutoConfiguration,
                                 AgentToolScanner, WorkflowRegistrar
     tool/                       @AgentTool annotation
     aop/                        AgentToolAspect (Micrometer counter/timer + logs)
-    web/                        RunController, WorkflowController, StatsController, StatsExtension,
-                                ApiExceptionHandler, RequestIdFilter, ApiKeyInterceptor, WeftWebConfig,
-                                PrincipalResolver
+    web/                        RunController, WorkflowController, ToolController, AgentProfileController,
+                                ConfigController, StatsController, StatsExtension, ApiExceptionHandler,
+                                RequestIdFilter, ApiKeyInterceptor, WeftWebConfig, PrincipalResolver
   src/main/resources/
     META-INF/spring/...AutoConfiguration.imports
     META-INF/resources/weft/    index.html, weft-dashboard.css, weft-dashboard.js (generic customizable dashboard at /weft/)
@@ -821,9 +850,9 @@ weft-demo/                      sample Spring Boot app built on both starters (e
                                 get_order / issue_refund_for_order), typed records, ToolNames
     DemoController, DemoData, DemoOrder, DemoRefundStore (contributes refundsInLedger to /api/stats)
   src/main/resources/           application.yml, logback-spring.xml, static/ demo dashboard (sign-in, vote progress, Ops console link)
-  src/test/java/dev/weft/       EngineIT, ApprovalAuthorizationIT, AgentEngineIT, AgentIT, AgentEvalIT,
-                                AgentVsWorkflowEvalIT, EndToEndIT, SecurityIT, JwtSecurityIT, ManualRetryIT,
-                                MultiInstanceIT, ApiKeySecurityIT + Testcontainers support
+  src/test/java/dev/weft/       EngineIT, ApprovalAuthorizationIT, AgentProfileIT, AgentEngineIT, AgentIT,
+                                AgentEvalIT, AgentVsWorkflowEvalIT, EndToEndIT, SecurityIT, JwtSecurityIT,
+                                ManualRetryIT, MultiInstanceIT, ApiKeySecurityIT + Testcontainers support
 loadtest/                       loadtest.mjs, chaos.mjs, agent-chaos.mjs, agent-eval-real.mjs (Basic-auth aware), results/*.json (raw evidence)
 ops/                            prometheus.yml (HTTP Basic for the admin scrape), Grafana provisioning + 30-panel dashboard
 docs/                           ARCHITECTURE.md, INTERNALS.md, API.md, BENCHMARKS.md, DEPLOY.md, DEMO.md, blog/durable-agent-loop.md, screenshots/

@@ -107,7 +107,7 @@ Why this order matters:
 
 | Class | Order / conditions | Beans (method names) |
 |---|---|---|
-| `WeftAutoConfiguration` | `before = TaskSchedulingAutoConfiguration`; `@ConditionalOnClass({JdbcClient, PlatformTransactionManager, MeterRegistry})`; `weft.enabled=true` (missing = true) | `Clock` (`weftClock`); `stepExecutor` (`ExecutorService`, virtual threads, `destroyMethod="close"`); `HttpClient`; `taskScheduler`; `JsonCodec`; `Expressions`; `ToolRegistry`; `ToolExecutor`; `AgentToolScanner`; `WorkflowStore`; `WorkflowValidator`; `WorkflowService`; `WorkflowRegistrar`; `RunStore`; `StepStore`; `AttemptStore`; `EventStore`; `ApprovalDecisionStore`; `RunViewFactory`; `WeftMetrics`; `Advancer`; `StepLifecycleService`; `RunService`; `ApprovalService`; `LlmPricing`; `MockLlmProvider` or `OpenAiCompatibleLlmProvider`; `LlmExecutor`; `HttpExecutor`; `WorkerLoop` |
+| `WeftAutoConfiguration` | `before = TaskSchedulingAutoConfiguration`; `@ConditionalOnClass({JdbcClient, PlatformTransactionManager, MeterRegistry})`; `weft.enabled=true` (missing = true) | `Clock` (`weftClock`); `stepExecutor` (`ExecutorService`, virtual threads, `destroyMethod="close"`); `HttpClient`; `taskScheduler`; `JsonCodec`; `Expressions`; `ToolRegistry`; `ToolExecutor`; `AgentToolScanner`; `AgentProfileStore`; `AgentProfileService`; `WorkflowStore`; `WorkflowValidator`; `WorkflowService` (receives `AgentProfileStore` to resolve `agent.profile`); `WorkflowRegistrar`; `RunStore`; `StepStore`; `AttemptStore`; `EventStore`; `ApprovalDecisionStore`; `RunViewFactory`; `WeftMetrics`; `Advancer`; `StepLifecycleService`; `RunService`; `ApprovalService`; `LlmPricing`; `MockLlmProvider` or `OpenAiCompatibleLlmProvider`; `LlmExecutor`; `HttpExecutor`; `WorkerLoop` |
 | `WeftSecurityAutoConfiguration` (security module) | `after = WeftAutoConfiguration`, `before = {WeftWebAutoConfiguration, SecurityAutoConfiguration}`; servlet web app; `SecurityFilterChain` + `HttpSecurity` on classpath; `RunService` bean present; `weft.security.enabled=true` (missing = true) | `SecurityContextPrincipalResolver` (a `PrincipalResolver`); `SecurityFilterChain` (stateless, CSRF disabled, JSON 401/403, endpoint role gates, `httpBasic` or `oauth2ResourceServer().jwt(...)` depending on `mode`); backs off if the app defines its own chain or `PrincipalResolver` |
 | `WeftWebAutoConfiguration` | `after = WeftAutoConfiguration`; servlet web application; `DispatcherServlet` + `JdbcClient` on classpath; `RunService` bean present; `weft.http.enabled=true` (missing = true) | `PrincipalResolver` default (returns null — unsecured mode); `RunController`; `WorkflowController`; `StatsController`; `ApiExceptionHandler`; `RequestIdFilter`; `WeftWebConfig` |
 | `WeftAopAutoConfiguration` | `after = WeftAutoConfiguration`; `Aspect`, `EnableAspectJAutoProxy`, `MeterRegistry` on classpath; `ToolRegistry` bean present; `weft.aop.enabled=true` (missing = true) | `@EnableAspectJAutoProxy(proxyTargetClass = true)`; `AgentToolAspect` (registry fallback) |
@@ -124,7 +124,7 @@ jdbc (DataSource/JdbcClient), TransactionTemplate, ObjectProvider<MeterRegistry>
         │          AttemptStore(jdbc) ApprovalDecisionStore(jdbc)
         ├─ JsonCodec(ObjectProvider<ObjectMapper>) ─ Expressions(json)
         ├─ ToolRegistry ─ ToolExecutor(tools,json) ─ AgentToolScanner(tools)
-        ├─ WorkflowValidator(expressions, tools) ─ WorkflowService(store, validator, json)
+        ├─ WorkflowValidator(expressions, tools) ─ WorkflowService(store, validator, json, agentProfiles)
         │        └─ WorkflowRegistrar(workflowService, ObjectProvider<Workflow>)
         ├─ WeftMetrics(registryProvider, stepStore) ─ Advancer(runs, steps, events, expressions, metrics)
         │        └─ StepLifecycleService(runs, steps, attempts, events, advancer, metrics, tx, props, clock)
@@ -504,7 +504,7 @@ engine metrics (`weft_step_duration_seconds{type="tool"}`) but not `weft_tool_*`
 
 ## 6.1 Durable agent loop internals
 
-### Tables (V3__agent_steps.sql)
+### Tables (V3__agent_steps.sql, V4__agent_profiles.sql)
 
 - `agent_state(step_run_id PK -> step_runs ON DELETE CASCADE, status, model, turn_count, tool_call_count,
   prompt_tokens, completion_tokens, cost_micros, pending_tool_call_id, transcript JSONB, final_output JSONB,
@@ -515,6 +515,13 @@ engine metrics (`weft_step_duration_seconds{type="tool"}`) but not `weft_tool_*`
   plus a partial index on open statuses (`NEW`, `AWAITING_APPROVAL`, `APPROVED`, `RUNNING`).
 - `agent_tool_decisions(id, step_run_id, tool_call_id, subject, roles, decision, comment, decided_at,
   UNIQUE(step_run_id, tool_call_id, subject), FK(step_run_id, tool_call_id) -> agent_tool_calls ON DELETE CASCADE)`.
+- `agent_profiles(name PK, description, config JSONB, version, created_at, updated_at)` - reusable `AgentConfig`
+  fragments (`AgentProfileStore`). `WorkflowService.resolveProfiles` runs before validation in `register` /
+  `registerIfChanged`: it loads the profile, calls `AgentConfig.merge(inline, profile)` (non-null inline fields
+  win, null inherit; tools/toolApprovals/outputSchema replaced as a whole), clears `profile` and returns a new
+  definition for validation/storage. `AgentProfileService.save` validates a synthetic agent step using the same
+  `WorkflowValidator` (placeholder prompt when the profile omits prompt). Dashboard APIs: `GET /api/tools`,
+  `GET /api/config` (ADMIN, masked), CRUD `/api/agent-profiles` (writes ADMIN).
 
 `StepStore.insert` gives `agent` steps (like `approval` steps) `maxAttempts = max(3, effectiveRetry.attempts())`.
 `StepStore.requeueAfterToolApproval` sets the step back to `QUEUED`, clears approval prompt/expiry/decision fields
@@ -1257,9 +1264,9 @@ starter's `StatsController` collects all such beans; no change to starter code i
 
 ### Add a migration
 
-Add `weft-core/src/main/resources/db/migration/V4__<name>.sql`. Never edit `V1__init.sql`,
-`V2__approval_authorization.sql` or `V3__agent_steps.sql` after they have been applied anywhere - Flyway checksum
-validation fails on the next start. Demo integration tests share one Testcontainers database for the JVM, so any
+Add `weft-core/src/main/resources/db/migration/V5__<name>.sql`. Never edit `V1__init.sql`,
+`V2__approval_authorization.sql`, `V3__agent_steps.sql` or `V4__agent_profiles.sql` after they have been applied
+anywhere - Flyway checksum validation fails on the next start. Demo integration tests share one Testcontainers database for the JVM, so any
 new tables that tests touch must be added to the `TRUNCATE` in `AbstractEngineIT`/`AbstractEndToEndIT` (or isolated
 with unique data; agent tables cascade from `step_runs`).
 Flyway runs automatically from the starter's Flyway dependencies; `spring.flyway.locations` defaults to
