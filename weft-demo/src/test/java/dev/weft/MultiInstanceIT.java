@@ -5,11 +5,20 @@ import static org.assertj.core.api.Assertions.fail;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.weft.agent.AgentMessage;
+import dev.weft.agent.AgentModelRequest;
+import dev.weft.agent.AgentModelResponse;
+import dev.weft.agent.MockAgentModel;
+import dev.weft.agent.ToolCall;
+import dev.weft.agent.ToolCallingModel;
+import dev.weft.common.JsonCodec;
 import dev.weft.demo.WeftDemoApplication;
 import dev.weft.engine.WorkerLoop;
+import dev.weft.executor.LlmPricing;
 import dev.weft.support.TestEnvironment;
 import dev.weft.tool.AgentTool;
 import dev.weft.tool.StepContext;
+import dev.weft.workflow.AgentConfig;
 import dev.weft.workflow.dsl.Workflow;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -27,9 +36,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -60,6 +71,44 @@ class MultiInstanceIT {
     private static final AtomicBoolean FIRST_CALL = new AtomicBoolean(true);
     private static final List<String> INVOCATIONS = Collections.synchronizedList(new ArrayList<>());
 
+    private static final CountDownLatch AGENT_FIRST_CALL_ENTERED = new CountDownLatch(1);
+    private static final CountDownLatch AGENT_RELEASE_FIRST_CALL = new CountDownLatch(1);
+    private static final AtomicBoolean AGENT_FIRST_CALL = new AtomicBoolean(true);
+    private static final List<String> AGENT_INVOCATIONS = Collections.synchronizedList(new ArrayList<>());
+    private static final Map<String, String> AGENT_LEDGER = new ConcurrentHashMap<>();
+    private static final AtomicInteger AGENT_LEDGER_WRITES = new AtomicInteger();
+
+    public record BlockingAgentArgs(String orderId) {
+    }
+
+    /**
+     * Delegates to the deterministic {@link MockAgentModel} for normal workflows, and acts as a
+     * two-step scripted model for the {@code blocking_agent_tool} probe: request the tool once,
+     * then answer with a final message after its result is in the transcript.
+     */
+    static final class ProbeToolCallingModel implements ToolCallingModel {
+
+        private final MockAgentModel delegate;
+
+        ProbeToolCallingModel(MockAgentModel delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public AgentModelResponse complete(AgentModelRequest request) {
+            boolean probe = request.tools().stream().anyMatch(tool -> "blocking_agent_tool".equals(tool.name()));
+            if (!probe) {
+                return delegate.complete(request);
+            }
+            boolean hasToolResult = request.messages().stream().anyMatch(message -> "tool".equals(message.role()));
+            AgentMessage message = hasToolResult
+                    ? AgentMessage.assistant("probe agent complete")
+                    : AgentMessage.assistantToolCalls("", List.of(new ToolCall(
+                    "probe-call-1", "blocking_agent_tool", Map.of("orderId", "ORD-1"))));
+            return new AgentModelResponse(message, "probe/test", 10, 5, 1L);
+        }
+    }
+
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
 
@@ -79,6 +128,27 @@ class MultiInstanceIT {
         @Bean
         BlockingProbeTools blockingProbeTools(Environment environment) {
             return new BlockingProbeTools(environment.getProperty("test.instance.id", "?"));
+        }
+
+        @Bean
+        Workflow agentProbe() {
+            return Workflow.named("multi-instance-agent-probe")
+                    .description("Test fixture: durable agent whose first tool call blocks until the latch is released.")
+                    .step("resolve", s -> s.name("Resolve with blocking agent tool")
+                            .retry(2, 100, 2.0, 1000)
+                            .agent(AgentConfig.builder()
+                                    .system("You are a probe agent.")
+                                    .prompt("Call blocking_agent_tool for {{ input.orderId }}.")
+                                    .tools("blocking_agent_tool")
+                                    .maxTurns(4)
+                                    .maxToolCalls(2)
+                                    .build()))
+                    .build();
+        }
+
+        @Bean
+        ToolCallingModel probeToolCallingModel(JsonCodec json, LlmPricing pricing) {
+            return new ProbeToolCallingModel(new MockAgentModel(json, pricing));
         }
     }
 
@@ -101,6 +171,26 @@ class MultiInstanceIT {
                 return Map.of("call", "blocked-attempt");
             }
             return Map.of("call", "fast-attempt");
+        }
+
+        @AgentTool(name = "blocking_agent_tool",
+                description = "Test tool: the first agent invocation blocks until released; side effects dedupe by idempotency key.")
+        public Map<String, Object> blockAgentOnce(BlockingAgentArgs args, StepContext context) throws InterruptedException {
+            AGENT_INVOCATIONS.add(instance + ":" + context.attempt() + ":" + context.idempotencyKey());
+            // Side-effect ledger keyed by the persisted idempotency key. The first invocation
+            // records the side effect, then blocks; a takeover replays the call with the same key.
+            String sideEffect = AGENT_LEDGER.computeIfAbsent(context.idempotencyKey(), key -> {
+                AGENT_LEDGER_WRITES.incrementAndGet();
+                return "SE-" + AGENT_LEDGER_WRITES.get();
+            });
+            if (AGENT_FIRST_CALL.compareAndSet(true, false)) {
+                AGENT_FIRST_CALL_ENTERED.countDown();
+                if (!AGENT_RELEASE_FIRST_CALL.await(20, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("blocking agent tool was never released");
+                }
+                return Map.of("call", "blocked-attempt", "sideEffect", sideEffect);
+            }
+            return Map.of("call", "fast-attempt", "sideEffect", sideEffect);
         }
     }
 
@@ -327,6 +417,203 @@ class MultiInstanceIT {
                     TestEnvironment.POSTGRES.getPassword());
                  java.sql.Statement statement = connection.createStatement()) {
                 statement.execute("DELETE FROM workflows WHERE name = 'multi-instance-blocking-probe'");
+            } catch (Exception ignored) {
+                // best-effort cleanup of the test-only workflow
+            }
+        }
+    }
+
+    @Test
+    void supportAgentToolApprovalParkedOnOneInstanceIsResumedByTheOtherAndRefundsOnce() throws Exception {
+        int portA = freePort();
+        int portB = freePort();
+        ConfigurableApplicationContext instanceA = startInstance("A", portA);
+        ConfigurableApplicationContext instanceB = startInstance("B", portB);
+        JdbcClient jdbc = instanceA.getBean(JdbcClient.class);
+        try {
+            Map<String, Object> input = new LinkedHashMap<>();
+            input.put("orderId", "ORD-2087");
+            input.put("customerName", "Meera Iyer");
+            input.put("amount", 199);
+            input.put("message", "Bought by mistake, please refund.");
+            HttpResponse<String> created = call(portA, "POST", "/api/runs",
+                    Map.of("workflow", "support-agent", "input", input), "requester");
+            assertThat(created.statusCode()).as("create support-agent run: %s", created.body()).isEqualTo(201);
+            String runId = JSON.readTree(created.body()).path("id").asText();
+
+            // The worker may park the run on either instance; read it through the other one.
+            JsonNode waiting = awaitStatus(portB, runId, "WAITING_APPROVAL", Duration.ofSeconds(20));
+            JsonNode resolve = step(waiting, "resolve");
+            assertThat(resolve.path("status").asText()).isEqualTo("WAITING_APPROVAL");
+            JsonNode agent = resolve.path("agent");
+            assertThat(agent.path("status").asText()).isEqualTo("WAITING_TOOL_APPROVAL");
+            assertThat(agent.path("turns").asInt()).isEqualTo(2);
+            assertThat(agent.path("toolCalls")).hasSize(2);
+            JsonNode refundCall = agent.path("toolCalls").get(1);
+            assertThat(refundCall.path("tool").asText()).isEqualTo("issue_refund_for_order");
+            assertThat(refundCall.path("status").asText()).isEqualTo("AWAITING_APPROVAL");
+            String key = runId + ":resolve:" + refundCall.path("toolCallId").asText();
+            assertThat(refundCall.path("idempotencyKey").asText()).isEqualTo(key);
+            assertThat(refundCall.path("toolCallId").asText()).isEqualTo(agent.path("pendingToolCallId").asText());
+            assertThat(jdbc.sql("SELECT count(*) FROM demo_refunds WHERE idempotency_key = ?")
+                    .param(key).query(Long.class).single()).isZero();
+            String stepId = resolve.path("id").asText();
+
+            // First vote on instance B, final vote on instance A; either instance resumes the loop.
+            HttpResponse<String> firstVote = call(portB, "POST",
+                    "/api/runs/" + runId + "/steps/" + stepId + "/decision",
+                    Map.of("decision", "approve", "comment", "reviewer vote on instance B"), "reviewer");
+            assertThat(firstVote.statusCode()).as("first vote: %s", firstVote.body()).isEqualTo(200);
+            assertThat(JSON.readTree(firstVote.body()).path("status").asText()).isEqualTo("WAITING_APPROVAL");
+            assertThat(step(JSON.readTree(firstVote.body()), "resolve").path("agent").path("toolCalls").get(1)
+                    .path("decisions")).hasSize(1);
+            assertThat(jdbc.sql("SELECT count(*) FROM demo_refunds WHERE idempotency_key = ?")
+                    .param(key).query(Long.class).single()).isZero();
+
+            HttpResponse<String> secondVote = call(portA, "POST",
+                    "/api/runs/" + runId + "/steps/" + stepId + "/decision",
+                    Map.of("decision", "approve", "comment", "finance vote on instance A"), "finance");
+            assertThat(secondVote.statusCode()).as("second vote: %s", secondVote.body()).isEqualTo(200);
+            assertThat(JSON.readTree(secondVote.body()).path("status").asText()).isIn("RUNNING", "SUCCEEDED");
+
+            JsonNode done = awaitStatus(portB, runId, "SUCCEEDED", Duration.ofSeconds(20));
+            JsonNode finished = step(done, "resolve");
+            JsonNode finishedAgent = finished.path("agent");
+            assertThat(finishedAgent.path("status").asText()).isEqualTo("COMPLETED");
+            assertThat(finishedAgent.path("stopReason").asText()).isEqualTo("schema_output");
+            assertThat(finishedAgent.path("turns").asInt()).isEqualTo(3);
+            assertThat(finishedAgent.path("toolCallCount").asInt()).isEqualTo(2);
+            assertThat(finishedAgent.path("finalOutput").path("status").asText()).isEqualTo("issued");
+            String refundId = finishedAgent.path("finalOutput").path("refundId").asText();
+            assertThat(refundId).startsWith("RF-");
+            JsonNode finishedRefund = finishedAgent.path("toolCalls").get(1);
+            assertThat(finishedRefund.path("status").asText()).isEqualTo("SUCCEEDED");
+            assertThat(finishedRefund.path("approvedBy").asText()).isEqualTo("finance");
+            assertThat(finishedRefund.path("decisions")).hasSize(2);
+            assertThat(finishedRefund.path("result").path("refundId").asText()).isEqualTo(refundId);
+            assertThat(step(done, "reply").path("status").asText()).isEqualTo("SUCCEEDED");
+            assertThat(jdbc.sql("SELECT count(*) FROM demo_refunds WHERE idempotency_key = ?")
+                    .param(key).query(Long.class).single()).isEqualTo(1L);
+            assertThat(jdbc.sql("SELECT refund_id FROM demo_refunds WHERE idempotency_key = ?")
+                    .param(key).query(String.class).single()).isEqualTo(refundId);
+        } finally {
+            instanceB.close();
+            instanceA.close();
+        }
+    }
+
+    @Test
+    void runningAgentToolCallIsTakenOverByTheOtherInstanceWithTheSameKeyAndStalledWorkerIsFenced()
+            throws Exception {
+        int portA = freePort();
+        int portB = freePort();
+        ConfigurableApplicationContext instanceA = startInstance("A", portA);
+        ConfigurableApplicationContext instanceB = startInstance("B", portB);
+        try {
+            JdbcClient jdbc = instanceA.getBean(JdbcClient.class);
+            String workerA = instanceA.getBean(WorkerLoop.class).workerId();
+            String workerB = instanceB.getBean(WorkerLoop.class).workerId();
+
+            HttpResponse<String> created = call(portA, "POST", "/api/runs",
+                    Map.of("workflow", "multi-instance-agent-probe", "input", Map.of("orderId", "ORD-1")),
+                    "requester");
+            assertThat(created.statusCode()).as("create agent probe run: %s", created.body()).isEqualTo(201);
+            String runId = JSON.readTree(created.body()).path("id").asText();
+            String key = runId + ":resolve:probe-call-1";
+
+            // The first worker has persisted the model turn (agent_tool_calls row) and is blocked inside the tool.
+            assertThat(AGENT_FIRST_CALL_ENTERED.await(15, TimeUnit.SECONDS))
+                    .as("the first agent tool invocation should have started and blocked").isTrue();
+            Map<String, Object> running = jdbc.sql("""
+                            SELECT id, status, attempt, lease_owner FROM step_runs
+                             WHERE run_id = ?::uuid AND step_key = 'resolve'
+                            """).param(runId).query().singleRow();
+            assertThat(running.get("status")).isEqualTo("RUNNING");
+            assertThat(((Number) running.get("attempt")).intValue()).isEqualTo(1);
+            String owner1 = (String) running.get("lease_owner");
+            assertThat(owner1).isIn(workerA, workerB);
+            String firstInstance = owner1.equals(workerA) ? "A" : "B";
+            String secondInstance = firstInstance.equals("A") ? "B" : "A";
+
+            UUID stepRunId = (UUID) running.get("id");
+            Map<String, Object> agentRow = jdbc.sql("""
+                            SELECT status, turn_count, tool_call_count, pending_tool_call_id
+                              FROM agent_state WHERE step_run_id = ?
+                            """).param(stepRunId).query().singleRow();
+            assertThat(agentRow.get("status")).isEqualTo("RUNNING");
+            assertThat(((Number) agentRow.get("turn_count")).intValue()).isEqualTo(1);
+            assertThat(((Number) agentRow.get("tool_call_count")).intValue()).isEqualTo(1);
+            Map<String, Object> callRow = jdbc.sql("""
+                            SELECT tool_name, status, idempotency_key FROM agent_tool_calls
+                             WHERE step_run_id = ? AND tool_call_id = 'probe-call-1'
+                            """).param(stepRunId).query().singleRow();
+            assertThat(callRow.get("tool_name")).isEqualTo("blocking_agent_tool");
+            assertThat(callRow.get("status")).isEqualTo("RUNNING");
+            assertThat(callRow.get("idempotency_key")).isEqualTo(key);
+
+            // Simulate a stalled worker (heartbeat is effectively disabled in these contexts):
+            // the other instance's reaper requeues the step and its worker resumes the loop.
+            jdbc.sql("UPDATE step_runs SET lease_expires_at = now() - interval '1 second' WHERE id = ?")
+                    .param(stepRunId).update();
+
+            JsonNode done = awaitStatus(portA, runId, "SUCCEEDED", Duration.ofSeconds(20));
+            JsonNode resolve = step(done, "resolve");
+            assertThat(resolve.path("output").asText()).isEqualTo("probe agent complete");
+            JsonNode agent = resolve.path("agent");
+            assertThat(agent.path("status").asText()).isEqualTo("COMPLETED");
+            assertThat(agent.path("turns").asInt()).isEqualTo(2);
+            assertThat(agent.path("toolCallCount").asInt()).isEqualTo(1);
+            JsonNode call = agent.path("toolCalls").get(0);
+            assertThat(call.path("status").asText()).isEqualTo("SUCCEEDED");
+            assertThat(call.path("idempotencyKey").asText()).isEqualTo(key);
+            assertThat(call.path("result").path("call").asText()).isEqualTo("fast-attempt");
+            String sideEffect = call.path("result").path("sideEffect").asText();
+            assertThat(sideEffect).isEqualTo("SE-1");
+
+            List<Map<String, Object>> attempts = jdbc.sql("""
+                            SELECT a.attempt, a.status
+                              FROM step_attempts a JOIN step_runs s ON s.id = a.step_run_id
+                             WHERE s.run_id = ?::uuid ORDER BY a.attempt
+                            """).param(runId).query().listOfRows();
+            assertThat(attempts).extracting(row -> row.get("status")).containsExactly("LEASE_EXPIRED", "SUCCEEDED");
+            // Attempt 1 ran on the first worker and blocked; attempt 2 was claimed by the other instance
+            // (the first instance's only permit was still held) and replayed the same persisted key.
+            assertThat(AGENT_INVOCATIONS).containsExactly(firstInstance + ":1:" + key, secondInstance + ":2:" + key);
+            assertThat(AGENT_LEDGER_WRITES.get()).as("side-effect writes for the idempotency key").isEqualTo(1);
+            assertThat(AGENT_LEDGER).containsOnly(Map.entry(key, sideEffect));
+
+            // Release the stalled worker: its late result must be fenced out by the completed step.
+            AGENT_RELEASE_FIRST_CALL.countDown();
+            long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            double staleTotal = 0;
+            while (System.nanoTime() < deadline) {
+                staleTotal = staleTotal(instanceA) + staleTotal(instanceB);
+                if (staleTotal >= 1.0) {
+                    break;
+                }
+                Thread.sleep(50);
+            }
+            assertThat(staleTotal).as("stale completions counter across both instances").isGreaterThanOrEqualTo(1.0);
+            Thread.sleep(200);
+            JsonNode afterStale = awaitStatus(portA, runId, "SUCCEEDED", Duration.ofSeconds(5));
+            assertThat(step(afterStale, "resolve").path("output").asText()).isEqualTo("probe agent complete");
+            assertThat(step(afterStale, "resolve").path("agent").path("toolCalls").get(0)
+                    .path("result").path("call").asText()).isEqualTo("fast-attempt");
+            assertThat(AGENT_LEDGER_WRITES.get()).isEqualTo(1);
+            assertThat(jdbc.sql("""
+                            SELECT a.status FROM step_attempts a JOIN step_runs s ON s.id = a.step_run_id
+                             WHERE s.run_id = ?::uuid ORDER BY a.attempt
+                            """).param(runId).query(String.class).list())
+                    .containsExactly("LEASE_EXPIRED", "SUCCEEDED");
+        } finally {
+            AGENT_RELEASE_FIRST_CALL.countDown();
+            instanceB.close();
+            instanceA.close();
+            try (java.sql.Connection connection = java.sql.DriverManager.getConnection(
+                    TestEnvironment.POSTGRES.getJdbcUrl(), TestEnvironment.POSTGRES.getUsername(),
+                    TestEnvironment.POSTGRES.getPassword());
+                 java.sql.Statement statement = connection.createStatement()) {
+                statement.execute("DELETE FROM workflows WHERE name = 'multi-instance-agent-probe'");
             } catch (Exception ignored) {
                 // best-effort cleanup of the test-only workflow
             }

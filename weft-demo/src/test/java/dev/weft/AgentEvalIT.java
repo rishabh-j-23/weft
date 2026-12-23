@@ -43,9 +43,9 @@ class AgentEvalIT extends AbstractEndToEndIT {
     private static final String REVIEWER = "reviewer";
     private static final String FINANCE = "finance";
 
-    private record Scenario(String id, String kind, String orderId, String customer, int amount, String message,
-                            String action, String comment, String expectedOutcome, boolean expectApproval,
-                            int expectedRefunds) {
+    static record Scenario(String id, String kind, String orderId, String customer, int amount, String message,
+                           String action, String comment, String expectedOutcome, boolean expectApproval,
+                           int expectedRefunds) {
     }
 
     private record Result(Scenario scenario, String runId, String status, String outcome, String refundId,
@@ -67,7 +67,7 @@ class AgentEvalIT extends AbstractEndToEndIT {
         return customers;
     }
 
-    private static List<Scenario> scenarios() {
+    static List<Scenario> scenarios() {
         List<Scenario> scenarios = new ArrayList<>();
         Map<String, String> customers = customers();
         int n = 0;
