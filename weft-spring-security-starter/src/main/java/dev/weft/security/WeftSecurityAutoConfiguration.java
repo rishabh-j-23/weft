@@ -47,7 +47,11 @@ import org.springframework.security.web.access.AccessDeniedHandler;
  *       operations dashboard ({@code /weft}, {@code /weft/**}), health/info actuator
  *       endpoints, {@code /api/demo/**} (demo stand-in systems called by tools), and
  *       {@code /error};</li>
- *   <li>{@code POST /api/workflows}: {@code adminRole} (default ADMIN);</li>
+ *   <li>{@code POST /api/workflows} and {@code POST}/{@code PUT}/{@code DELETE}
+ *       {@code /api/agent-profiles/**}: {@code adminRole} (default ADMIN);</li>
+ *   <li>{@code GET /api/config}: {@code adminRole} (read-only effective configuration,
+ *       secrets masked); {@code GET /api/tools} and {@code GET /api/agent-profiles} are
+ *       available to any authenticated API user;</li>
  *   <li>{@code POST /api/runs}: {@code runnerRole} (default RUNNER) or ADMIN;</li>
  *   <li>{@code POST /api/runs/*&#47;retry}: {@code adminRole} (default ADMIN), like workflow
  *       registration — manual retry is an operator action;</li>
@@ -93,6 +97,11 @@ public class WeftSecurityAutoConfiguration {
                         // Demo stand-in CRM/refunds endpoints are called by Java tools without user context.
                         .requestMatchers("/api/demo/**").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/workflows").hasRole(properties.adminRole())
+                        .requestMatchers(HttpMethod.POST, "/api/agent-profiles", "/api/agent-profiles/**")
+                        .hasRole(properties.adminRole())
+                        .requestMatchers(HttpMethod.PUT, "/api/agent-profiles/**").hasRole(properties.adminRole())
+                        .requestMatchers(HttpMethod.DELETE, "/api/agent-profiles/**").hasRole(properties.adminRole())
+                        .requestMatchers("/api/config").hasRole(properties.adminRole())
                         .requestMatchers(HttpMethod.POST, "/api/runs/*/retry").hasRole(properties.adminRole())
                         .requestMatchers(HttpMethod.POST, "/api/runs")
                         .hasAnyRole(properties.runnerRole(), properties.adminRole())

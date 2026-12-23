@@ -31,6 +31,8 @@ import dev.weft.run.RunViewFactory;
 import dev.weft.run.StepStore;
 import dev.weft.tool.ToolExecutor;
 import dev.weft.tool.ToolRegistry;
+import dev.weft.workflow.AgentProfileService;
+import dev.weft.workflow.AgentProfileStore;
 import dev.weft.workflow.WorkflowService;
 import dev.weft.workflow.WorkflowStore;
 import dev.weft.workflow.WorkflowValidator;
@@ -162,9 +164,22 @@ public class WeftAutoConfiguration {
     }
 
     @Bean
+    @ConditionalOnMissingBean(AgentProfileStore.class)
+    public AgentProfileStore weftAgentProfileStore(JdbcClient jdbc, JsonCodec json) {
+        return new AgentProfileStore(jdbc, json);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AgentProfileService.class)
+    public AgentProfileService weftAgentProfileService(AgentProfileStore profiles, WorkflowValidator validator) {
+        return new AgentProfileService(profiles, validator);
+    }
+
+    @Bean
     @ConditionalOnMissingBean(WorkflowService.class)
-    public WorkflowService weftWorkflowService(WorkflowStore store, WorkflowValidator validator, JsonCodec json) {
-        return new WorkflowService(store, validator, json);
+    public WorkflowService weftWorkflowService(WorkflowStore store, WorkflowValidator validator, JsonCodec json,
+                                               AgentProfileStore profiles) {
+        return new WorkflowService(store, validator, json, profiles);
     }
 
     @Bean

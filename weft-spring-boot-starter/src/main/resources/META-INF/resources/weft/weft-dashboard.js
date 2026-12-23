@@ -87,11 +87,9 @@
         return JSON.parse(JSON.stringify(value));
     }
 
-    function loadConfig() {
+    function mergeConfig(saved) {
         const cfg = defaultConfig();
-        let saved = null;
-        try { saved = JSON.parse(localStorage.getItem(LS_CONFIG) || "null"); } catch (e) { /* ignore */ }
-        if (saved && typeof saved === "object") {
+        if (saved && typeof saved === "object" && !Array.isArray(saved)) {
             if (typeof saved.title === "string" && saved.title.trim()) cfg.title = saved.title.trim().slice(0, 80);
             if (["emerald", "blue", "violet", "amber"].includes(saved.accent)) cfg.accent = saved.accent;
             if (["comfortable", "compact"].includes(saved.density)) cfg.density = saved.density;
@@ -119,6 +117,12 @@
             if (!cfg.kpis.some((k) => k.key === def.key)) cfg.kpis.push({ key: def.key, visible: def.visible });
         }
         return cfg;
+    }
+
+    function loadConfig() {
+        let saved = null;
+        try { saved = JSON.parse(localStorage.getItem(LS_CONFIG) || "null"); } catch (e) { /* ignore */ }
+        return mergeConfig(saved);
     }
 
     function saveConfig() {
@@ -173,6 +177,15 @@
         workflows: [],
         selectedWorkflow: null,
         workflowJsonDirty: false,
+        tools: [],
+        toolsLoaded: false,
+        toolSig: "",
+        profiles: [],
+        profilesLoaded: false,
+        profileSig: "",
+        selectedProfile: null,
+        builder: null,
+        editorMode: "builder",
         runs: [],
         selectedRunId: null,
         detail: null,
@@ -591,6 +604,9 @@
         state.workflowJsonDirty = false;
         setWorkflowMsg("", "error");
         loadWorkflowJsonFromSelected();
+        const wf = currentWorkflow();
+        state.builder = wf ? builderFromDefinition(wf) : null;
+        renderBuilder();
         renderWorkflowSelect();
         renderWorkflowList();
     }
@@ -611,7 +627,14 @@
         } else {
             renderWorkflowSelect();
             renderWorkflowList();
-            if (!state.workflowJsonDirty) loadWorkflowJsonFromSelected();
+            if (!state.workflowJsonDirty) {
+                loadWorkflowJsonFromSelected();
+                const wf = currentWorkflow();
+                if (state.editorMode === "builder" && wf) {
+                    state.builder = builderFromDefinition(wf);
+                    renderBuilder();
+                }
+            }
         }
     }
 
@@ -709,6 +732,8 @@
             state.config.lastWorkflow = saved.name;
             saveConfig();
             $("workflowJson").value = pretty(saved);
+            state.builder = builderFromDefinition(saved);
+            renderBuilder();
             setWorkflowMsg("Registered '" + saved.name + "' (" + (saved.steps || []).length + " step(s)). Existing runs keep their snapshotted definition.", "ok");
             await refreshWorkflows();
             toast("Workflow '" + saved.name + "' registered / updated");
@@ -719,6 +744,754 @@
             state.registering = false;
             btn.disabled = false;
             btn.textContent = "Register / update";
+        }
+    }
+
+    /* ---------------- tools, agent profiles, config drawer ---------------- */
+
+    function toolNames() {
+        return (state.tools || []).map((tool) => tool.name);
+    }
+
+    function toolByName(name) {
+        return (state.tools || []).find((tool) => tool.name === name) || null;
+    }
+
+    async function refreshTools() {
+        try {
+            const res = await api("/api/tools");
+            state.tools = Array.isArray(res.body) ? res.body : [];
+        } catch (e) {
+            if (e.status === 401) throw e;
+        }
+        state.toolsLoaded = true;
+        const toolSig = JSON.stringify(state.tools.map((tool) => [tool.name, tool.typedArguments, tool.description || ""]));
+        const changed = toolSig !== state.toolSig;
+        state.toolSig = toolSig;
+        if (changed && state.editorMode === "builder" && state.builder) {
+            renderBuilder();
+        }
+    }
+
+    async function refreshProfiles() {
+        try {
+            const res = await api("/api/agent-profiles");
+            state.profiles = Array.isArray(res.body) ? res.body : [];
+        } catch (e) {
+            if (e.status === 401) throw e;
+            state.profiles = state.profiles || [];
+        }
+        state.profilesLoaded = true;
+        const sig = JSON.stringify(state.profiles.map((p) => [p.name, p.version, p.description || ""]));
+        const changed = sig !== state.profileSig;
+        state.profileSig = sig;
+        renderProfileList();
+        if (changed && state.editorMode === "builder" && state.builder) {
+            renderBuilder();
+        }
+    }
+
+    function renderProfileList() {
+        const list = $("profileList");
+        if (!list) return;
+        if (!state.profiles.length) {
+            list.innerHTML = `<div class="empty">No agent profiles yet. Save one below, then reference it from an agent step with <code>profile</code>.</div>`;
+            return;
+        }
+        list.innerHTML = state.profiles.map((profile) => {
+            const active = profile.name === state.selectedProfile ? " active" : "";
+            const desc = profile.description ? `<span class="profile-desc">${esc(profile.description)}</span>` : "";
+            return `<button type="button" class="profile-item${active}" data-profile="${esc(profile.name)}" title="Load ${esc(profile.name)}">
+                <span class="profile-name">${esc(profile.name)}</span>
+                <span class="chip subtle">v${esc(profile.version)}</span>${desc}
+            </button>`;
+        }).join("");
+    }
+
+    function setProfileMsg(text, kind) {
+        const el = $("profileMsg");
+        if (!el) return;
+        el.textContent = text || "";
+        el.className = kind === "ok" ? "inline-ok" : "inline-error";
+    }
+
+    function selectProfile(name) {
+        const profile = state.profiles.find((p) => p.name === name);
+        if (!profile) return;
+        state.selectedProfile = profile.name;
+        $("profileName").value = profile.name;
+        $("profileDesc").value = profile.description || "";
+        $("profileJson").value = pretty(profile.config || {});
+        $("profileDeleteBtn").disabled = false;
+        setProfileMsg("", "error");
+        renderProfileList();
+    }
+
+    function newProfile() {
+        state.selectedProfile = null;
+        $("profileName").value = "";
+        $("profileDesc").value = "";
+        $("profileJson").value = pretty({
+            system: "You are a careful support agent. Finish with strict JSON.",
+            tools: ["get_order", "issue_refund_for_order"],
+            maxTurns: 6,
+            maxToolCalls: 4,
+            maxIdenticalToolCalls: 2,
+            expectJson: true,
+            toolApprovals: {
+                issue_refund_for_order: {
+                    description: "Approve the agent's refund of INR {{ input.amount }} for {{ input.orderId }}?",
+                    timeoutSeconds: 3600,
+                    approverRoles: ["REVIEWER", "FINANCE"],
+                    requiredApprovals: 2,
+                    separationOfDuties: true
+                }
+            }
+        });
+        $("profileDeleteBtn").disabled = true;
+        setProfileMsg("New profile - edit the fields and Save.", "ok");
+        renderProfileList();
+    }
+
+    async function saveProfile() {
+        const name = $("profileName").value.trim();
+        if (!name) {
+            setProfileMsg("Profile name is required.", "error");
+            return;
+        }
+        let config;
+        try {
+            config = JSON.parse($("profileJson").value.trim() || "{}");
+        } catch (e) {
+            setProfileMsg("Config JSON is invalid: " + e.message, "error");
+            return;
+        }
+        if (!config || typeof config !== "object" || Array.isArray(config)) {
+            setProfileMsg("Config must be a JSON object with AgentConfig fields.", "error");
+            return;
+        }
+        const btn = $("profileSaveBtn");
+        btn.disabled = true;
+        setProfileMsg("", "error");
+        try {
+            const res = await api("/api/agent-profiles", {
+                method: "POST",
+                body: JSON.stringify({ name, description: $("profileDesc").value.trim(), config })
+            });
+            const saved = res.body;
+            state.selectedProfile = saved.name;
+            $("profileName").value = saved.name;
+            $("profileDesc").value = saved.description || "";
+            $("profileJson").value = pretty(saved.config || {});
+            setProfileMsg("Saved profile '" + saved.name + "' (v" + saved.version + "). Re-register a workflow to pick up changes.", "ok");
+            await refreshProfiles();
+            toast("Agent profile '" + saved.name + "' saved");
+        } catch (e) {
+            if (e.status !== 401) setProfileMsg(errorMessage(e), "error");
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    async function deleteProfile() {
+        const name = state.selectedProfile;
+        if (!name) return;
+        if (!window.confirm("Delete agent profile '" + name + "'? Registered workflows keep their snapshotted config.")) return;
+        try {
+            await api("/api/agent-profiles/" + encodeURIComponent(name), { method: "DELETE" });
+            state.selectedProfile = null;
+            state.profileSig = "";
+            await refreshProfiles();
+            newProfile();
+            setProfileMsg("Deleted profile '" + name + "'.", "ok");
+            toast("Agent profile '" + name + "' deleted");
+        } catch (e) {
+            if (e.status !== 401) setProfileMsg(errorMessage(e), "error");
+        }
+    }
+
+    function openConfig() {
+        $("configOverlay").hidden = false;
+        $("configBody").innerHTML = `<div class="empty">Loading configuration.</div>`;
+        loadConfigView();
+    }
+
+    function closeConfig() {
+        $("configOverlay").hidden = true;
+    }
+
+    async function loadConfigView() {
+        try {
+            const res = await api("/api/config");
+            renderConfigView(res.body);
+        } catch (e) {
+            if (e.status === 401) return;
+            const message = e.status === 403
+                ? "ADMIN role required to view effective configuration."
+                : errorMessage(e);
+            $("configBody").innerHTML = `<div class="empty">${esc(message)}</div>`;
+        }
+    }
+
+    function formatConfigValue(value) {
+        if (Array.isArray(value)) return value.join("  ·  ");
+        if (typeof value === "boolean") return value ? "yes" : "no";
+        if (value === null || value === undefined) return "-";
+        return String(value);
+    }
+
+    function configSectionHtml(title, object) {
+        const rows = Object.entries(object || {}).map(([key, value]) =>
+            `<div class="kv-row"><span class="kv-key">${esc(humanizeKey(key))}</span><span class="kv-value">${esc(formatConfigValue(value))}</span></div>`).join("");
+        return `<section class="cfg-section"><div class="cfg-title">${esc(title)}</div><div class="kv-grid">${rows}</div></section>`;
+    }
+
+    function renderConfigView(cfg) {
+        const body = $("configBody");
+        if (!cfg || typeof cfg !== "object") {
+            body.innerHTML = `<div class="empty">Configuration response was empty.</div>`;
+            return;
+        }
+        const general = { baseUrl: cfg.baseUrl, apiKeyConfigured: cfg.apiKeyConfigured };
+        let html = configSectionHtml("General", general)
+            + configSectionHtml("Engine", cfg.engine)
+            + configSectionHtml("Worker", cfg.worker)
+            + configSectionHtml("LLM provider (LLM + agent steps)", cfg.llm)
+            + configSectionHtml("Security", cfg.security);
+        if (Array.isArray(cfg.notes) && cfg.notes.length) {
+            html += `<section class="cfg-section"><div class="cfg-title">Notes</div><ul class="config-notes">${cfg.notes.map((note) => `<li>${esc(note)}</li>`).join("")}</ul></section>`;
+        }
+        body.innerHTML = html;
+    }
+
+    function exportDashboardConfig() {
+        const blob = new Blob([JSON.stringify(state.config, null, 2) + "\n"], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "weft-dashboard-config.json";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast("Dashboard settings exported");
+    }
+
+    function importDashboardConfig(file) {
+        const reader = new FileReader();
+        reader.onload = () => {
+            try {
+                const parsed = JSON.parse(String(reader.result));
+                if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                    throw new Error("Expected a JSON object");
+                }
+                state.config = mergeConfig(parsed);
+                saveConfig();
+                applyConfig();
+                if (state.stats) syncKpiCatalog();
+                renderCustomizer();
+                schedulePolling();
+                renderKpis();
+                renderFilters();
+                renderRuns();
+                toast("Dashboard settings imported");
+            } catch (e) {
+                toast("Import failed: " + e.message, true);
+            } finally {
+                $("cfgImportFile").value = "";
+            }
+        };
+        reader.readAsText(file);
+    }
+
+    /* ---------------- visual workflow / agent builder ---------------- */
+
+    const STEP_TYPES = ["llm", "http", "approval", "tool", "agent"];
+    const NUMBER_FIELDS = new Set(["temperature", "maxTokens", "maxTurns", "maxToolCalls", "maxTotalTokens",
+        "maxCostMicros", "maxIdenticalToolCalls", "timeoutSeconds", "requiredApprovals", "maxAttempts",
+        "initialDelayMs", "multiplier", "maxDelayMs"]);
+
+    function ensureTypeConfig(step, type) {
+        if (type === "llm") step.llm = step.llm || { system: "", prompt: "" };
+        else if (type === "http") step.http = step.http || { method: "GET", url: "" };
+        else if (type === "approval") step.approval = step.approval || { description: "", timeoutSeconds: 3600 };
+        else if (type === "tool") step.tool = step.tool || { name: "" };
+        else if (type === "agent") step.agent = step.agent || { system: "", prompt: "" };
+    }
+
+    function builderFromDefinition(definition) {
+        const def = definition && typeof definition === "object" ? definition : {};
+        const steps = Array.isArray(def.steps) ? def.steps.map((raw) => {
+            if (!raw || typeof raw !== "object") return { key: "step", type: "llm", llm: { system: "", prompt: "" } };
+            const step = clone(raw);
+            step.type = STEP_TYPES.includes(step.type) ? step.type : "llm";
+            ensureTypeConfig(step, step.type);
+            return step;
+        }) : [];
+        return { name: def.name || "", description: def.description || "", steps };
+    }
+
+    function nextStepKey(prefix) {
+        const steps = (state.builder && state.builder.steps) || [];
+        let n = 1;
+        while (steps.some((step) => step.key === prefix + "_" + n)) n++;
+        return prefix + "_" + n;
+    }
+
+    function addBuilderStep(type) {
+        if (!state.builder) state.builder = { name: "", description: "", steps: [] };
+        const step = { key: nextStepKey(type), type };
+        ensureTypeConfig(step, type);
+        if (type === "llm") step.llm = { system: "", prompt: "" };
+        if (type === "http") step.http = { method: "GET", url: "" };
+        if (type === "approval") step.approval = { description: "", timeoutSeconds: 3600 };
+        if (type === "tool") step.tool = { name: "" };
+        if (type === "agent") step.agent = { system: "", prompt: "" };
+        state.builder.steps.push(step);
+        renderBuilder();
+        syncBuilderToJson();
+        $("workflowEditorWrap").open = true;
+    }
+
+    function builderField(label, controlHtml, className) {
+        return `<div class="builder-field${className ? " " + className : ""}"><span class="field-label">${label}</span>${controlHtml}</div>`;
+    }
+
+    function toolChipsHtml(stepIndex, agent) {
+        if (!state.tools.length) {
+            return `<div class="builder-hint">No tools are registered in this application. Register <code>@AgentTool</code> methods to expose them here.</div>`;
+        }
+        const selected = Array.isArray(agent.tools) ? agent.tools : [];
+        return `<div class="tool-chip-list">` + state.tools.map((tool) => {
+            const checked = selected.includes(tool.name);
+            const title = (tool.description || "") + (tool.typedArguments ? " (typed args)" : " (context-only)");
+            return `<label class="tool-chip${checked ? " on" : ""}" title="${esc(title)}">
+                <input type="checkbox" data-b="agent-tool" data-step="${stepIndex}" data-tool="${esc(tool.name)}"${checked ? " checked" : ""}>
+                <span>${esc(tool.name)}</span>
+            </label>`;
+        }).join("") + `</div>`;
+    }
+
+    function approvalToolOptions(current) {
+        const names = ["*", ...toolNames()];
+        if (!names.includes(current)) names.push(current);
+        return names.map((name) =>
+            `<option value="${esc(name)}"${name === current ? " selected" : ""}>${esc(name === "*" ? "* (any tool)" : name)}</option>`).join("");
+    }
+
+    function approvalsEditorHtml(step, index) {
+        const agent = step.agent || {};
+        const approvals = agent.toolApprovals && typeof agent.toolApprovals === "object" ? agent.toolApprovals : {};
+        const entries = Object.entries(approvals);
+        const rows = entries.map(([key, raw]) => {
+            const policy = raw && typeof raw === "object" ? raw : {};
+            const roles = Array.isArray(policy.approverRoles) ? policy.approverRoles.join(", ") : "";
+            const num = (value) => (value === undefined || value === null ? "" : esc(value));
+            return `<div class="approval-row">
+                <select data-b="approval-key" data-step="${index}" data-key="${esc(key)}" title="Tool name or *">${approvalToolOptions(key)}</select>
+                <input type="text" data-b="approval" data-step="${index}" data-key="${esc(key)}" data-prop="description" value="${esc(policy.description || "")}" placeholder="Approval prompt (template)" title="Prompt shown to approvers">
+                <input type="number" data-b="approval" data-step="${index}" data-key="${esc(key)}" data-prop="timeoutSeconds" value="${num(policy.timeoutSeconds)}" placeholder="3600" min="1" title="Timeout seconds">
+                <input type="text" data-b="approval" data-step="${index}" data-key="${esc(key)}" data-prop="approverRoles" value="${esc(roles)}" placeholder="Roles (e.g. REVIEWER, FINANCE)" title="Eligible roles, comma separated">
+                <input type="number" data-b="approval" data-step="${index}" data-key="${esc(key)}" data-prop="requiredApprovals" value="${num(policy.requiredApprovals)}" placeholder="1" min="1" title="Required distinct approvals">
+                <label class="checkbox cfg-check" title="Separation of duties (requester cannot approve)"><input type="checkbox" data-b="approval" data-step="${index}" data-key="${esc(key)}" data-prop="separationOfDuties"${policy.separationOfDuties ? " checked" : ""}><span>SoD</span></label>
+                <button type="button" class="icon-btn danger" data-b="remove-approval" data-step="${index}" data-key="${esc(key)}" title="Remove approval policy">&#10005;</button>
+            </div>`;
+        }).join("");
+        return `<div class="approval-rows">${rows}<button type="button" class="ghost-btn small" data-b="add-approval" data-step="${index}">+ Add tool approval</button></div>`;
+    }
+
+    function stepEditorHtml(step, index) {
+        const type = step.type || "llm";
+        const cfg = step[type] && typeof step[type] === "object" ? step[type] : {};
+        const retry = step.retry && typeof step.retry === "object" ? step.retry : {};
+        const val = (v) => esc(v === undefined || v === null ? "" : v);
+        const toolHint = type === "tool" && toolByName(cfg.name)
+            ? `<div class="builder-hint">${esc(toolByName(cfg.name).description || "Registered tool")}${toolByName(cfg.name).typedArguments ? " · typed arguments (JSON Schema available to the model)" : " · context-only tool"}</div>`
+            : "";
+        let fields = "";
+        if (type === "llm") {
+            fields = `
+                ${builderField("System prompt", `<textarea rows="2" data-b="cfg" data-step="${index}" data-config="llm" data-prop="system" placeholder="Optional system instructions">${esc(cfg.system || "")}</textarea>`)}
+                ${builderField("User prompt *", `<textarea rows="3" data-b="cfg" data-step="${index}" data-config="llm" data-prop="prompt" placeholder="Prompt, e.g. Classify {{ input.message }}">${esc(cfg.prompt || "")}</textarea>`)}
+                <div class="builder-grid">
+                    ${builderField("Model", `<input type="text" data-b="cfg" data-step="${index}" data-config="llm" data-prop="model" value="${val(cfg.model)}" placeholder="default model" spellcheck="false">`)}
+                    ${builderField("Temperature", `<input type="number" step="0.1" min="0" max="2" data-b="cfg" data-step="${index}" data-config="llm" data-prop="temperature" value="${val(cfg.temperature)}" placeholder="0">`)}
+                    ${builderField("Max tokens", `<input type="number" min="1" data-b="cfg" data-step="${index}" data-config="llm" data-prop="maxTokens" value="${val(cfg.maxTokens)}" placeholder="512">`)}
+                    ${builderField("Strict JSON", `<label class="checkbox cfg-check builder-check"><input type="checkbox" data-b="cfg" data-step="${index}" data-config="llm" data-prop="expectJson"${cfg.expectJson ? " checked" : ""}><span>expectJson</span></label>`)}
+                </div>`;
+        } else if (type === "http") {
+            const method = String(cfg.method || "GET").toUpperCase();
+            fields = `
+                <div class="builder-grid">
+                    ${builderField("Method", `<select data-b="cfg" data-step="${index}" data-config="http" data-prop="method">${["GET", "POST", "PUT", "PATCH", "DELETE"].map((m) => `<option${m === method ? " selected" : ""}>${m}</option>`).join("")}</select>`)}
+                    ${builderField("URL *", `<input type="text" data-b="cfg" data-step="${index}" data-config="http" data-prop="url" value="${val(cfg.url)}" placeholder="https://api.example.com or {{ baseUrl }}/..." spellcheck="false">`)}
+                    ${builderField("Timeout (s)", `<input type="number" min="1" max="30" data-b="cfg" data-step="${index}" data-config="http" data-prop="timeoutSeconds" value="${val(cfg.timeoutSeconds)}" placeholder="10">`)}
+                </div>
+                ${builderField("Body (optional)", `<textarea rows="2" data-b="cfg" data-step="${index}" data-config="http" data-prop="body" placeholder='{"orderId":"{{ input.orderId }}"}'>${esc(cfg.body || "")}</textarea>`)}`;
+        } else if (type === "approval") {
+            fields = `
+                ${builderField("Prompt template", `<textarea rows="2" data-b="cfg" data-step="${index}" data-config="approval" data-prop="description" placeholder="Approve refund of INR {{ input.amount }}?">${esc(cfg.description || "")}</textarea>`)}
+                <div class="builder-grid">
+                    ${builderField("Timeout (s)", `<input type="number" min="1" data-b="cfg" data-step="${index}" data-config="approval" data-prop="timeoutSeconds" value="${val(cfg.timeoutSeconds)}" placeholder="3600">`)}
+                    ${builderField("Eligible roles", `<input type="text" data-b="cfg" data-step="${index}" data-config="approval" data-prop="approverRoles" value="${esc(Array.isArray(cfg.approverRoles) ? cfg.approverRoles.join(", ") : "")}" placeholder="any authenticated approver" spellcheck="false">`)}
+                    ${builderField("Required approvals", `<input type="number" min="1" max="10" data-b="cfg" data-step="${index}" data-config="approval" data-prop="requiredApprovals" value="${val(cfg.requiredApprovals)}" placeholder="1">`)}
+                    ${builderField("Separation of duties", `<label class="checkbox cfg-check builder-check"><input type="checkbox" data-b="cfg" data-step="${index}" data-config="approval" data-prop="separationOfDuties"${cfg.separationOfDuties ? " checked" : ""}><span>requester cannot approve</span></label>`)}
+                </div>`;
+        } else if (type === "tool") {
+            fields = `
+                ${builderField("Tool handler *", `<input type="text" list="weftToolsDatalist" data-b="cfg" data-step="${index}" data-config="tool" data-prop="name" value="${val(cfg.name)}" placeholder="registered tool name" spellcheck="false">`)}
+                ${toolHint}`;
+        } else if (type === "agent") {
+            const profileName = cfg.profile || "";
+            const profiles = state.profiles || [];
+            const profileOptions = `<option value="">- none (inline config) -</option>` + profiles.map((p) =>
+                `<option value="${esc(p.name)}"${p.name === profileName ? " selected" : ""}>${esc(p.name)} (v${esc(p.version)})</option>`).join("");
+            if (profileName && !profiles.some((p) => p.name === profileName)) {
+                profileOptions += `<option value="${esc(profileName)}" selected>${esc(profileName)} (missing?)</option>`;
+            }
+            const inherit = profileName ? " (blank = inherit from profile)" : "";
+            fields = `
+                <div class="builder-grid">
+                    ${builderField("Agent profile", `<select data-b="cfg" data-step="${index}" data-config="agent" data-prop="profile">${profileOptions}</select>`)}
+                    ${builderField("Model" + inherit, `<input type="text" data-b="cfg" data-step="${index}" data-config="agent" data-prop="model" value="${val(cfg.model)}" placeholder="default model" spellcheck="false">`)}
+                    <div class="builder-field"><span class="field-label">Strict JSON output</span><label class="checkbox cfg-check builder-check"><input type="checkbox" data-b="cfg" data-step="${index}" data-config="agent" data-prop="expectJson"${cfg.expectJson ? " checked" : ""}><span>expectJson</span></label></div>
+                </div>
+                ${profileName ? `<div class="builder-hint">Unset fields inherit from profile <strong>${esc(profileName)}</strong>; fields filled here override it. Prompt is usually supplied inline.</div>` : ""}
+                ${builderField("System prompt" + inherit, `<textarea rows="2" data-b="cfg" data-step="${index}" data-config="agent" data-prop="system" placeholder="You are a careful support agent..." spellcheck="false">${esc(cfg.system || "")}</textarea>`)}
+                ${builderField("User prompt" + (profileName ? " (required unless the profile supplies one)" : " *"), `<textarea rows="3" data-b="cfg" data-step="${index}" data-config="agent" data-prop="prompt" placeholder="Order: {{ input.orderId }} | {{ input.message }}" spellcheck="false">${esc(cfg.prompt || "")}</textarea>`)}
+                <div class="builder-grid">
+                    ${builderField("Temperature", `<input type="number" step="0.1" min="0" max="2" data-b="cfg" data-step="${index}" data-config="agent" data-prop="temperature" value="${val(cfg.temperature)}" placeholder="0">`)}
+                    ${builderField("Max tokens/turn", `<input type="number" min="1" data-b="cfg" data-step="${index}" data-config="agent" data-prop="maxTokens" value="${val(cfg.maxTokens)}" placeholder="512">`)}
+                    ${builderField("Max turns", `<input type="number" min="1" max="32" data-b="cfg" data-step="${index}" data-config="agent" data-prop="maxTurns" value="${val(cfg.maxTurns)}" placeholder="8">`)}
+                    ${builderField("Max tool calls", `<input type="number" min="0" max="128" data-b="cfg" data-step="${index}" data-config="agent" data-prop="maxToolCalls" value="${val(cfg.maxToolCalls)}" placeholder="16">`)}
+                </div>
+                <div class="builder-grid">
+                    ${builderField("Max identical calls", `<input type="number" min="1" max="10" data-b="cfg" data-step="${index}" data-config="agent" data-prop="maxIdenticalToolCalls" value="${val(cfg.maxIdenticalToolCalls)}" placeholder="2">`)}
+                    ${builderField("Token budget", `<input type="number" min="1" data-b="cfg" data-step="${index}" data-config="agent" data-prop="maxTotalTokens" value="${val(cfg.maxTotalTokens)}" placeholder="unlimited">`)}
+                    ${builderField("Cost budget (micros)", `<input type="number" min="0" data-b="cfg" data-step="${index}" data-config="agent" data-prop="maxCostMicros" value="${val(cfg.maxCostMicros)}" placeholder="unlimited">`)}
+                </div>
+                <div class="builder-field"><span class="field-label">Tool allowlist${profileName ? " (checked tools override the profile; leave all unchecked to inherit)" : " (only checked tools are exposed to the model)"}</span>${toolChipsHtml(index, cfg)}</div>
+                ${builderField("Output schema JSON <span class=\"cfg-note-inline\">(optional; implies strict JSON final answer)</span>", `<textarea rows="3" data-b="cfg" data-step="${index}" data-config="agent" data-prop="outputSchema" data-json="true" placeholder='{"type":"object","properties":{"status":{"type":"string"}},"required":["status"]}' spellcheck="false">${esc(cfg.outputSchema ? JSON.stringify(cfg.outputSchema, null, 2) : "")}</textarea>`)}
+                <div class="builder-field"><span class="field-label">Per-tool approvals</span>${approvalsEditorHtml(step, index)}</div>`;
+        }
+        return `<div class="step-editor" data-step-card="${index}">
+            <div class="step-editor-head">
+                <span class="step-index">${String(index + 1).padStart(2, "0")}</span>
+                <input class="builder-key" type="text" data-b="step" data-step="${index}" data-prop="key" value="${val(step.key)}" placeholder="key" title="Step key (identified in outputs and expressions)" spellcheck="false">
+                <select data-b="step" data-step="${index}" data-prop="type" title="Step type">${STEP_TYPES.map((t) => `<option value="${t}"${t === type ? " selected" : ""}>${t}</option>`).join("")}</select>
+                <input class="builder-name" type="text" data-b="step" data-step="${index}" data-prop="name" value="${val(step.name)}" placeholder="Label" title="Step label" spellcheck="false">
+                <button type="button" class="icon-btn" data-b="move-step" data-step="${index}" data-dir="-1" title="Move step up"${index === 0 ? " disabled" : ""}>&#8593;</button>
+                <button type="button" class="icon-btn" data-b="move-step" data-step="${index}" data-dir="1" title="Move step down"${index === state.builder.steps.length - 1 ? " disabled" : ""}>&#8595;</button>
+                <button type="button" class="icon-btn danger" data-b="remove-step" data-step="${index}" title="Remove step">&#10005;</button>
+            </div>
+            <div class="step-editor-body">
+                <div class="builder-grid">
+                    ${builderField("When (optional expression)", `<input type="text" data-b="step" data-step="${index}" data-prop="when" value="${val(step.when)}" placeholder="input.amount &gt; 250 or steps.triage.output.risk == 'high'" spellcheck="false">`)}
+                    ${builderField("Retry attempts", `<input type="number" min="1" max="10" data-b="retry" data-step="${index}" data-prop="maxAttempts" value="${val(retry.maxAttempts)}" placeholder="1">`)}
+                    ${builderField("Initial delay (ms)", `<input type="number" min="0" data-b="retry" data-step="${index}" data-prop="initialDelayMs" value="${val(retry.initialDelayMs)}" placeholder="250">`)}
+                    ${builderField("Multiplier", `<input type="number" step="0.1" min="1" data-b="retry" data-step="${index}" data-prop="multiplier" value="${val(retry.multiplier)}" placeholder="2.0">`)}
+                    ${builderField("Max delay (ms)", `<input type="number" min="0" data-b="retry" data-step="${index}" data-prop="maxDelayMs" value="${val(retry.maxDelayMs)}" placeholder="5000">`)}
+                </div>
+                <div class="builder-config-fields">${fields}</div>
+            </div>
+        </div>`;
+    }
+
+    function renderBuilder() {
+        const host = $("workflowBuilder");
+        if (!host) return;
+        const toolsList = `<datalist id="weftToolsDatalist">${toolNames().map((name) => `<option value="${esc(name)}"></option>`).join("")}</datalist>`;
+        if (!state.builder) {
+            host.innerHTML = toolsList + `<div class="empty">No workflow loaded. Select one above, or press <strong>New JSON</strong> to start from a template.</div>`;
+            return;
+        }
+        const b = state.builder;
+        const steps = Array.isArray(b.steps) ? b.steps : [];
+        host.innerHTML = toolsList + `
+            <div class="builder-top">
+                <div class="cfg-row">
+                    <div>${builderField("Workflow name *", `<input type="text" data-b="workflow" data-prop="name" value="${esc(b.name || "")}" placeholder="refund-triage" spellcheck="false">`)}</div>
+                    <div>${builderField("Description", `<input type="text" data-b="workflow" data-prop="description" value="${esc(b.description || "")}" placeholder="Optional summary" spellcheck="false">`)}</div>
+                </div>
+                <div class="builder-steps">${steps.length ? steps.map((step, index) => stepEditorHtml(step, index)).join("") : `<div class="empty">No steps yet - add one below.</div>`}</div>
+                <div class="builder-add"><span class="field-label">Add step</span>${STEP_TYPES.map((type) => `<button type="button" class="ghost-btn small" data-b="add-step" data-type="${type}">+ ${type.toUpperCase()}</button>`).join("")}</div>
+            </div>`;
+    }
+
+    function cleanEmpty(raw) {
+        const out = raw && typeof raw === "object" ? clone(raw) : {};
+        for (const key of Object.keys(out)) {
+            const value = out[key];
+            if (value === "" || value === null || value === undefined) delete out[key];
+            else if (Array.isArray(value) && value.length === 0) delete out[key];
+            else if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0) delete out[key];
+        }
+        return out;
+    }
+
+    function cleanBuilderStep(step) {
+        const type = STEP_TYPES.includes(step.type) ? step.type : "llm";
+        const out = { key: (step.key || "").trim(), type };
+        if ((step.name || "").trim()) out.name = step.name.trim();
+        if ((step.when || "").trim()) out.when = step.when.trim();
+        const retry = cleanEmpty(step.retry);
+        if (Object.keys(retry).length) out.retry = retry;
+        for (const [key, value] of Object.entries(step)) {
+            if (["key", "name", "type", "when", "retry", "llm", "http", "approval", "tool", "agent"].includes(key)) continue;
+            out[key] = clone(value);
+        }
+        const cfg = cleanEmpty(step[type]);
+        if (type === "agent") {
+            if (!cfg.prompt && cfg.profile) delete cfg.prompt;
+            if (Array.isArray(cfg.tools) && cfg.tools.length === 0) delete cfg.tools;
+        }
+        out[type] = cfg;
+        return out;
+    }
+
+    function cleanBuilderDefinition() {
+        const b = state.builder || { name: "", description: "", steps: [] };
+        const definition = { name: (b.name || "").trim(), description: (b.description || "").trim(), steps: (b.steps || []).map(cleanBuilderStep) };
+        if (!definition.description) delete definition.description;
+        return definition;
+    }
+
+    function syncBuilderToJson() {
+        if (!state.builder) return;
+        $("workflowJson").value = pretty(cleanBuilderDefinition());
+        state.workflowJsonDirty = true;
+    }
+
+    function setEditorMode(mode) {
+        if (mode === state.editorMode) return;
+        if (mode === "builder") {
+            let parsed;
+            try {
+                parsed = JSON.parse($("workflowJson").value || "{}");
+            } catch (e) {
+                setWorkflowMsg("Fix the JSON before switching to the visual builder: " + e.message, "error");
+                return;
+            }
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                setWorkflowMsg("Workflow JSON must be an object before switching to the visual builder.", "error");
+                return;
+            }
+            state.builder = builderFromDefinition(parsed);
+            state.editorMode = "builder";
+            renderBuilder();
+        } else {
+            if (state.builder) syncBuilderToJson();
+            state.editorMode = "json";
+        }
+        $("builderTabBtn").classList.toggle("active", state.editorMode === "builder");
+        $("jsonTabBtn").classList.toggle("active", state.editorMode === "json");
+        $("workflowBuilder").hidden = state.editorMode !== "builder";
+        $("workflowJsonPane").hidden = state.editorMode !== "json";
+        if (state.editorMode === "json") $("workflowJson").focus();
+    }
+
+    function parseBuilderField(target, el) {
+        const prop = el.dataset.prop;
+        if (!prop) return true;
+        if (el.type === "checkbox") {
+            target[prop] = el.checked;
+            return true;
+        }
+        const raw = el.value;
+        if (el.dataset.json === "true") {
+            if (!raw.trim()) {
+                delete target[prop];
+                el.classList.remove("invalid");
+                return true;
+            }
+            try {
+                const wasInvalid = el.classList.contains("invalid");
+                target[prop] = JSON.parse(raw);
+                el.classList.remove("invalid");
+                if (wasInvalid) setWorkflowMsg("", "error");
+                return true;
+            } catch (e) {
+                el.classList.add("invalid");
+                setWorkflowMsg("Invalid JSON in " + prop + ": " + e.message, "error");
+                return false;
+            }
+        }
+        if (prop === "approverRoles") {
+            const roles = raw.split(",").map((role) => role.trim()).filter(Boolean);
+            if (roles.length) target[prop] = roles;
+            else delete target[prop];
+            return true;
+        }
+        if (NUMBER_FIELDS.has(prop)) {
+            if (raw.trim() === "") {
+                delete target[prop];
+                return true;
+            }
+            const number = Number(raw);
+            if (Number.isFinite(number)) {
+                target[prop] = number;
+                return true;
+            }
+            el.classList.add("invalid");
+            return false;
+        }
+        if (raw === "") delete target[prop];
+        else target[prop] = raw;
+        return true;
+    }
+
+    function builderStep(index) {
+        return state.builder && state.builder.steps ? state.builder.steps[index] : null;
+    }
+
+    function onBuilderInput(el) {
+        if (!state.builder || !el || !el.dataset || !el.dataset.b) return;
+        const kind = el.dataset.b;
+        const step = builderStep(Number(el.dataset.step));
+        if (kind === "workflow") {
+            state.builder[el.dataset.prop] = el.value;
+            syncBuilderToJson();
+            return;
+        }
+        if (kind === "step" && step) {
+            if (el.dataset.prop === "type") return;
+            if (parseBuilderField(step, el)) syncBuilderToJson();
+            return;
+        }
+        if (kind === "retry" && step) {
+            step.retry = step.retry || {};
+            if (parseBuilderField(step.retry, el)) {
+                if (!Object.keys(step.retry).length) delete step.retry;
+                syncBuilderToJson();
+            }
+            return;
+        }
+        if (kind === "cfg" && step) {
+            const key = el.dataset.config;
+            step[key] = step[key] || {};
+            if (parseBuilderField(step[key], el)) syncBuilderToJson();
+            return;
+        }
+        if (kind === "approval" && step) {
+            step.agent = step.agent || {};
+            step.agent.toolApprovals = step.agent.toolApprovals || {};
+            const policy = step.agent.toolApprovals[el.dataset.key];
+            if (policy && parseBuilderField(policy, el)) syncBuilderToJson();
+        }
+    }
+
+    function onBuilderAction(el) {
+        if (!el || !el.dataset || !el.dataset.b) return;
+        const kind = el.dataset.b;
+        const index = Number(el.dataset.step);
+        if (kind === "add-step") {
+            addBuilderStep(el.dataset.type);
+            return;
+        }
+        const step = builderStep(index);
+        if (!step) return;
+        if (kind === "remove-step") {
+            state.builder.steps.splice(index, 1);
+            renderBuilder();
+            syncBuilderToJson();
+            return;
+        }
+        if (kind === "move-step") {
+            const dir = Number(el.dataset.dir);
+            const target = index + dir;
+            if (target < 0 || target >= state.builder.steps.length) return;
+            const steps = state.builder.steps;
+            const tmp = steps[index];
+            steps[index] = steps[target];
+            steps[target] = tmp;
+            renderBuilder();
+            syncBuilderToJson();
+            return;
+        }
+        if (kind === "agent-tool") {
+            const card = el.closest(".step-editor");
+            const names = card ? Array.from(card.querySelectorAll('[data-b="agent-tool"]:checked')).map((box) => box.dataset.tool) : [];
+            step.agent = step.agent || {};
+            if (names.length) step.agent.tools = names;
+            else delete step.agent.tools;
+            el.closest(".tool-chip")?.classList.toggle("on", el.checked);
+            syncBuilderToJson();
+            return;
+        }
+        if (kind === "add-approval") {
+            step.agent = step.agent || {};
+            const approvals = step.agent.toolApprovals = step.agent.toolApprovals || {};
+            let key = "*";
+            if (Object.prototype.hasOwnProperty.call(approvals, "*")) {
+                const used = new Set(Object.keys(approvals));
+                key = toolNames().find((name) => !used.has(name));
+                if (!key) {
+                    let n = 2;
+                    while (used.has("tool_" + n)) n++;
+                    key = "tool_" + n;
+                }
+            }
+            approvals[key] = { description: "Approve tool call '{{ tool.name }}'?", timeoutSeconds: 3600 };
+            renderBuilder();
+            syncBuilderToJson();
+            return;
+        }
+        if (kind === "remove-approval") {
+            if (step.agent && step.agent.toolApprovals) {
+                delete step.agent.toolApprovals[el.dataset.key];
+                if (!Object.keys(step.agent.toolApprovals).length) delete step.agent.toolApprovals;
+            }
+            renderBuilder();
+            syncBuilderToJson();
+            return;
+        }
+        if (kind === "approval-key") {
+            if (!step.agent || !step.agent.toolApprovals) return;
+            const oldKey = el.dataset.key;
+            const newKey = el.value;
+            if (oldKey === newKey) return;
+            const approvals = step.agent.toolApprovals;
+            const next = {};
+            for (const [key, value] of Object.entries(approvals)) {
+                if (key === oldKey) next[newKey] = value;
+                else next[key] = value;
+            }
+            step.agent.toolApprovals = next;
+            renderBuilder();
+            syncBuilderToJson();
+            return;
+        }
+        if (kind === "step" && el.dataset.prop === "type") {
+            const nextType = STEP_TYPES.includes(el.value) ? el.value : "llm";
+            step.type = nextType;
+            ensureTypeConfig(step, nextType);
+            renderBuilder();
+            syncBuilderToJson();
+            return;
+        }
+        if (kind === "cfg" && el.dataset.prop === "profile") {
+            const key = el.dataset.config;
+            step[key] = step[key] || {};
+            if (el.value) step[key].profile = el.value;
+            else delete step[key].profile;
+            renderBuilder();
+            syncBuilderToJson();
+            return;
+        }
+        // Generic change events (checkboxes, selects, text blur).
+        if (kind === "retry") {
+            step.retry = step.retry || {};
+            if (parseBuilderField(step.retry, el)) {
+                if (!Object.keys(step.retry).length) delete step.retry;
+                syncBuilderToJson();
+            }
+        } else if (kind === "cfg") {
+            step[el.dataset.config] = step[el.dataset.config] || {};
+            if (parseBuilderField(step[el.dataset.config], el)) syncBuilderToJson();
+        } else if (kind === "step") {
+            if (parseBuilderField(step, el)) syncBuilderToJson();
+        } else if (kind === "approval" && step.agent && step.agent.toolApprovals && step.agent.toolApprovals[el.dataset.key]) {
+            if (parseBuilderField(step.agent.toolApprovals[el.dataset.key], el)) syncBuilderToJson();
         }
     }
 
@@ -1126,6 +1899,8 @@
         state.refreshing = true;
         updateLiveStatus();
         const tasks = [refreshStats(), refreshWorkflows()];
+        if (!state.toolsLoaded || manual) tasks.push(refreshTools());
+        if (!state.profilesLoaded || manual) tasks.push(refreshProfiles());
         if (state.config.panels.runs) tasks.push(loadRuns());
         if (state.selectedRunId) tasks.push(refreshDetail());
         const results = await Promise.allSettled(tasks);
@@ -1256,6 +2031,12 @@
             renderFilters();
             renderRuns();
             toast("Dashboard settings reset to defaults");
+        });
+        $("cfgExportBtn").addEventListener("click", exportDashboardConfig);
+        $("cfgImportBtn").addEventListener("click", () => $("cfgImportFile").click());
+        $("cfgImportFile").addEventListener("change", () => {
+            const file = $("cfgImportFile").files && $("cfgImportFile").files[0];
+            if (file) importDashboardConfig(file);
         });
     }
 
@@ -1491,15 +2272,53 @@
         $("resetWorkflowJsonBtn").addEventListener("click", () => {
             state.workflowJsonDirty = false;
             loadWorkflowJsonFromSelected();
+            const wf = currentWorkflow();
+            state.builder = wf ? builderFromDefinition(wf) : null;
+            renderBuilder();
             setWorkflowMsg("", "error");
             toast("Editor reset to the loaded definition");
         });
         $("newWorkflowBtn").addEventListener("click", () => {
+            const template = clone(NEW_WORKFLOW_TEMPLATE);
             state.workflowJsonDirty = true;
-            $("workflowJson").value = pretty(NEW_WORKFLOW_TEMPLATE);
+            state.builder = builderFromDefinition(template);
+            if (state.editorMode === "builder") {
+                renderBuilder();
+                syncBuilderToJson();
+            } else {
+                $("workflowJson").value = pretty(template);
+            }
             $("workflowEditorWrap").open = true;
-            setWorkflowMsg("New workflow template loaded — edit and Register / update.", "ok");
-            $("workflowJson").focus();
+            setWorkflowMsg("New workflow template loaded - edit and Register / update.", "ok");
+            const target = document.querySelector('#workflowBuilder [data-b="workflow"][data-prop="name"]');
+            if (target) target.focus();
+        });
+        document.querySelectorAll("[data-editor-mode]").forEach((button) => {
+            button.addEventListener("click", () => setEditorMode(button.dataset.editorMode));
+        });
+        $("workflowBuilder").addEventListener("input", (event) => onBuilderInput(event.target));
+        $("workflowBuilder").addEventListener("change", (event) => onBuilderAction(event.target));
+        $("workflowBuilder").addEventListener("click", (event) => {
+            const button = event.target.closest("[data-b]");
+            if (!button) return;
+            if (["add-step", "remove-step", "move-step", "add-approval", "remove-approval"].includes(button.dataset.b)) {
+                event.preventDefault();
+                onBuilderAction(button);
+            }
+        });
+
+        $("profileList").addEventListener("click", (event) => {
+            const item = event.target.closest("[data-profile]");
+            if (item) selectProfile(item.dataset.profile);
+        });
+        $("profileNewBtn").addEventListener("click", newProfile);
+        $("profileSaveBtn").addEventListener("click", saveProfile);
+        $("profileDeleteBtn").addEventListener("click", deleteProfile);
+
+        $("configBtn").addEventListener("click", openConfig);
+        $("configClose").addEventListener("click", closeConfig);
+        $("configOverlay").addEventListener("click", (event) => {
+            if (event.target === $("configOverlay")) closeConfig();
         });
 
         $("statusFilters").addEventListener("click", (event) => {
@@ -1552,7 +2371,8 @@
 
         document.addEventListener("keydown", (event) => {
             if (event.key !== "Escape") return;
-            if (!$("customizeOverlay").hidden) closeCustomizer();
+            if (!$("configOverlay").hidden) closeConfig();
+            else if (!$("customizeOverlay").hidden) closeCustomizer();
             else if (state.authOpen && state.canAccess) closeAuth();
         });
         document.addEventListener("visibilitychange", () => {

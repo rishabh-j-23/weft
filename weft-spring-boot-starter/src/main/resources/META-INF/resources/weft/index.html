@@ -25,6 +25,7 @@
         <span class="live-status" id="liveStatus" title="Polling status">connecting…</span>
         <button type="button" class="ghost-btn" id="refreshBtn" title="Refresh all data now">Refresh</button>
         <button type="button" class="ghost-btn" id="customizeBtn" title="Customize KPI cards, panels, theme, density and refresh rate">Customize</button>
+        <button type="button" class="ghost-btn" id="configBtn" title="View read-only effective configuration (ADMIN role)">Config</button>
         <a class="ghost-btn" href="/actuator/prometheus" target="_blank" rel="noopener" title="Prometheus metrics (ADMIN role in secured apps)">Metrics</a>
         <button type="button" class="ghost-btn auth-btn" id="accountBtn" title="Sign in, switch credentials or sign out"><span id="accountLabel">Sign in</span></button>
     </div>
@@ -71,14 +72,47 @@
             </div>
             <div class="workflow-list" id="workflowList"></div>
             <details class="json-editor" id="workflowEditorWrap">
-                <summary>Workflow definition JSON — inspect, register or update <span class="tag-admin">ADMIN</span></summary>
-                <textarea id="workflowJson" rows="13" spellcheck="false" placeholder="{}"></textarea>
+                <summary>Workflow builder / JSON - inspect, create, register or update <span class="tag-admin">ADMIN</span></summary>
+                <div class="editor-tabs">
+                    <button type="button" class="editor-tab active" id="builderTabBtn" data-editor-mode="builder">Visual builder</button>
+                    <button type="button" class="editor-tab" id="jsonTabBtn" data-editor-mode="json">JSON</button>
+                    <span class="spacer"></span>
+                    <button type="button" class="ghost-btn small" id="resetWorkflowJsonBtn" title="Reset the editor to the loaded definition">Reset</button>
+                </div>
+                <div id="workflowBuilder" class="builder"></div>
+                <div id="workflowJsonPane" hidden>
+                    <textarea id="workflowJson" rows="13" spellcheck="false" placeholder="{}"></textarea>
+                </div>
                 <div class="editor-actions">
-                    <button type="button" class="ghost-btn small" id="resetWorkflowJsonBtn" title="Reset editor to the loaded definition">Reset</button>
                     <button type="button" class="primary-btn small" id="registerWorkflowBtn">Register / update</button>
                 </div>
                 <p class="inline-error" id="workflowMsg" role="alert"></p>
-                <p class="hint">Strict JSON is validated on the server. Registering an existing name publishes a new version; in-flight runs keep their snapshot. Tool steps must name handlers already registered in the app.</p>
+                <p class="hint" id="workflowHint">The visual builder generates the same strict JSON the API validates; switch to JSON for full control. Tool names, schemas and agent profiles come from the live app. Registering an existing name publishes a new version; in-flight runs keep their snapshot.</p>
+            </details>
+            <details class="json-editor" id="profilesEditorWrap">
+                <summary>Agent profiles - reusable agent config <span class="tag-admin">ADMIN</span></summary>
+                <div class="profile-list" id="profileList"></div>
+                <div class="profile-form">
+                    <div class="cfg-row">
+                        <div>
+                            <label class="field-label" for="profileName">Name</label>
+                            <input id="profileName" type="text" maxlength="64" spellcheck="false" placeholder="refund-policy">
+                        </div>
+                        <div>
+                            <label class="field-label" for="profileDesc">Description</label>
+                            <input id="profileDesc" type="text" maxlength="500" spellcheck="false" placeholder="Shared refund policy">
+                        </div>
+                    </div>
+                    <label class="field-label" for="profileJson">Config JSON <span class="cfg-note-inline">(AgentConfig fields; <code>prompt</code> may be omitted and supplied by the workflow)</span></label>
+                    <textarea id="profileJson" rows="9" spellcheck="false" placeholder='{"system":"You are a careful support agent.","tools":["get_order","issue_refund_for_order"],"maxTurns":6,"toolApprovals":{"*":{"description":"Approve?","timeoutSeconds":3600,"approverRoles":["REVIEWER"],"requiredApprovals":2,"separationOfDuties":true}}}'></textarea>
+                    <div class="editor-actions">
+                        <button type="button" class="ghost-btn small" id="profileNewBtn">New profile</button>
+                        <button type="button" class="primary-btn small" id="profileSaveBtn">Save profile</button>
+                        <button type="button" class="ghost-btn small" id="profileDeleteBtn">Delete</button>
+                    </div>
+                    <p class="inline-error" id="profileMsg" role="alert"></p>
+                    <p class="hint">Saving bumps the profile version. Workflows keep their snapshotted config until re-registered; new registrations resolve the profile and inline fields override it.</p>
+                </div>
             </details>
         </section>
     </aside>
@@ -195,7 +229,30 @@
         </div>
         <div class="drawer-foot">
             <button type="button" class="ghost-btn" id="cfgReset">Reset to defaults</button>
+            <span class="spacer"></span>
+            <button type="button" class="ghost-btn small" id="cfgImportBtn" title="Import a dashboard settings JSON file">Import</button>
+            <button type="button" class="ghost-btn small" id="cfgExportBtn" title="Download these dashboard settings as JSON">Export</button>
+            <input type="file" id="cfgImportFile" accept="application/json,.json" hidden>
             <span class="drawer-foot-note">Saved locally · no server config</span>
+        </div>
+    </aside>
+</div>
+
+<!-- Effective configuration drawer -->
+<div class="overlay drawer-overlay" id="configOverlay" hidden>
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="configTitle">
+        <div class="drawer-head">
+            <div>
+                <h2 id="configTitle">Effective configuration</h2>
+                <p class="drawer-sub">Read-only values bound at startup. Change them with environment variables or <code>application.yml</code> and restart - see <code>docs/DEPLOY.md</code>.</p>
+            </div>
+            <button type="button" class="ghost-btn small" id="configClose" aria-label="Close configuration">Close</button>
+        </div>
+        <div class="drawer-body" id="configBody">
+            <div class="empty">Loading configuration.</div>
+        </div>
+        <div class="drawer-foot">
+            <span class="drawer-foot-note">API keys and credentials are never returned - only "configured" flags.</span>
         </div>
     </aside>
 </div>

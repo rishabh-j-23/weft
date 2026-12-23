@@ -32,6 +32,8 @@ import dev.weft.run.StepStore;
 import dev.weft.tool.StepHandler;
 import dev.weft.tool.ToolExecutor;
 import dev.weft.tool.ToolRegistry;
+import dev.weft.workflow.AgentProfileService;
+import dev.weft.workflow.AgentProfileStore;
 import dev.weft.workflow.StepDefinition;
 import dev.weft.workflow.StepType;
 import dev.weft.workflow.ToolConfig;
@@ -97,6 +99,8 @@ class WeftAutoConfigurationTest {
             assertThat(registry.find("weft.steps.manual_retries").tag("type", "tool")
                     .counter()).isNotNull().extracting(Counter::count).isEqualTo(0.0);
             assertThat(context).hasSingleBean(WorkflowService.class);
+            assertThat(context).hasSingleBean(AgentProfileStore.class);
+            assertThat(context).hasSingleBean(AgentProfileService.class);
             assertThat(context).hasSingleBean(WorkflowValidator.class);
             assertThat(context).hasSingleBean(WorkflowRegistrar.class);
             assertThat(context).hasSingleBean(ToolRegistry.class);

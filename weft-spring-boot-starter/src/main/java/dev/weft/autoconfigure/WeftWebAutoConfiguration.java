@@ -4,16 +4,23 @@ import dev.weft.common.JsonCodec;
 import dev.weft.config.WeftProperties;
 import dev.weft.run.ApprovalService;
 import dev.weft.run.RunService;
+import dev.weft.config.WeftProperties;
+import dev.weft.web.AgentProfileController;
 import dev.weft.web.ApiExceptionHandler;
+import dev.weft.web.ConfigController;
 import dev.weft.web.PrincipalResolver;
 import dev.weft.web.RequestIdFilter;
 import dev.weft.web.RunController;
 import dev.weft.web.StatsController;
 import dev.weft.web.StatsExtension;
+import dev.weft.web.ToolController;
 import dev.weft.web.WeftWebConfig;
 import dev.weft.web.WorkflowController;
+import dev.weft.workflow.AgentProfileService;
 import dev.weft.workflow.WorkflowService;
+import dev.weft.tool.ToolRegistry;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.core.env.Environment;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -58,6 +65,24 @@ public class WeftWebAutoConfiguration {
     @ConditionalOnMissingBean(WorkflowController.class)
     public WorkflowController weftWorkflowController(WorkflowService workflows, JsonCodec json) {
         return new WorkflowController(workflows, json);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(ToolController.class)
+    public ToolController weftToolController(ToolRegistry tools) {
+        return new ToolController(tools);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(ConfigController.class)
+    public ConfigController weftConfigController(WeftProperties properties, Environment environment) {
+        return new ConfigController(properties, environment);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AgentProfileController.class)
+    public AgentProfileController weftAgentProfileController(AgentProfileService profiles) {
+        return new AgentProfileController(profiles);
     }
 
     @Bean
