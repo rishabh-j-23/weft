@@ -28,5 +28,21 @@ jobs:
           name: surefire-reports
           path: "**/target/surefire-reports/*"
           if-no-files-found: ignore
+      - name: Upload JaCoCo coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-reports
+          path: "**/target/site/**"
+          if-no-files-found: ignore
+      - name: Upload agent evaluation results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-eval-results
+          path: |
+            weft-demo/target/agent-eval-results.json
+            weft-demo/target/agent-vs-workflow-results.json
+          if-no-files-found: ignore
       - name: Build Docker image
         run: docker build -t weft-demo:ci .

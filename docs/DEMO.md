@@ -52,8 +52,10 @@ curl -s -u reviewer:reviewer -X POST http://localhost:8088/api/runs/$RUN_ID/step
   -H 'Content-Type: application/json' -d '{"decision":"reject","comment":"Outside refund window"}'
 ```
 
-Screenshot ideas: the parked `resolve` card with the agent panel + approval banner; the completed agent panel with
-`status: issued`; the denied run with `status: blocked` and `agent.tool_call.denied_fed_back`.
+Screenshots already captured from the running dashboard with headless Chrome:
+`docs/screenshots/07-agent-awaiting-approval.png` (parked mid-loop with policy chips, tool calls, idempotency keys
+and approval box), `08-agent-completed.png` (schema-valid output, both approvers, executed refund) and
+`09-agent-denied.png` (denial fed back, run completed `blocked`, no refund).
 
 ## Blog post outline
 

@@ -152,7 +152,7 @@ the request id.
 | `tools.*` records/helpers | `RefundInput`, `TriageResult`, `CrmOrder`, `RefundResult`, `RefundRequest`; `ToolNames` constants shared by DSL and annotations; `ToolHttp` error mapping; `DemoClientConfiguration` builds the `RestClient` |
 | `DemoController`, `DemoData`, `DemoOrder`, `DemoRefundStore` | Stand-in CRM (transient faults, `delayMs`) and refunds ledger; `DemoRefundStore implements StatsExtension` to add `refundsInLedger` to `/api/stats` |
 | resources | `application.yml` (env-var mapping), `logback-spring.xml` (MDC pattern), `static/` dashboard |
-| tests | `EngineIT`, `ApprovalAuthorizationIT`, `AgentEngineIT`, `AgentIT`, `EndToEndIT`, `SecurityIT`, `JwtSecurityIT`, `ManualRetryIT`, `MultiInstanceIT`, `ApiKeySecurityIT`, `support/*` |
+| tests | `EngineIT`, `ApprovalAuthorizationIT`, `AgentEngineIT`, `AgentIT`, `AgentEvalIT`, `AgentVsWorkflowEvalIT`, `EndToEndIT`, `SecurityIT`, `JwtSecurityIT`, `ManualRetryIT`, `MultiInstanceIT`, `ApiKeySecurityIT`, `support/*` |
 
 No application has to component-scan `dev.weft`; the starter is discovered through Spring Boot's
 `AutoConfiguration.imports`. The demo's test contexts point at `WeftDemoApplication` explicitly.
@@ -835,18 +835,23 @@ sandbox property.
 
 ## Testing strategy
 
-**123 tests** (`mvn test`, all passing) run across the four modules — 55 core, 23 boot starter, 10 security
-starter, 35 demo integration — plus 4 integration tests in the separate `weft-expense-approval` consumer. Core
+**160 tests** (`mvn test`, all passing) run across the four modules - 72 core, 24 boot starter, 10 security
+starter, 54 demo integration - plus 4 integration tests in the separate `weft-expense-approval` consumer. Core
 and starter tests are fast unit/context tests with no Docker; `weft-demo` integration tests use a real PostgreSQL
 16 container via Testcontainers (`TestEnvironment` starts one `postgres:16-alpine` container and picks a free
 port; the same image as `docker-compose.yml`). `JwtSecurityIT` additionally serves an embedded JWKS endpoint and
-signs real RS256 bearer tokens.
+signs real RS256 bearer tokens. JaCoCo produces a per-module report under `<module>/target/site/jacoco/`; CI
+uploads those reports and the agent evaluation JSON artifacts.
 
 | Module | Class | Tests | What it pins down |
 |---|---|---|---|
 | core | `WorkflowValidatorTest` | 15 | strict JSON parsing (unknown fields rejected), JSON tool steps parsed/validated, duplicate keys, empty steps, bad names, bad LLM/HTTP config, tool config required + name pattern + registry lookup, config blocks for other types rejected, retry bounds, approval-policy validation (role names, duplicates, quorum bounds, defaults), invalid condition/template |
 | core | `ToolExecutorTest` | 8 | `StepContext` metadata/idempotency key, typed record input + single-field input, committed output conversion and errors, record output normalisation, null/scalar normalisation, `ToolException` retryability preserved, unexpected exceptions/unknown tools permanent, registry duplicate/blank-name rejection and sorted names |
-| core | `WorkflowDslTest` | 5 | DSL builds all four step types with conditions/retries, validates and round-trips through strict JSON, step needs one action, mixed action types rejected, duplicate keys caught by validator, convenience overloads, `.approvers/.requiredApprovals/.separationOfDuties` serialization and legacy defaults |
+| core | `WorkflowDslTest` | 5 | DSL builds all step types (incl. `agent`) with conditions/retries, validates and round-trips through strict JSON, step needs one action, mixed action types rejected, duplicate keys caught by validator, convenience overloads, `.approvers/.requiredApprovals/.separationOfDuties` serialization and legacy defaults |
+| core | `AgentWorkflowTest` | 7 | `AgentConfig` DSL build + strict JSON round-trip, agent layout/layout-conflict rules, prompt/template validation, unknown-tool and limit/budget validation, output-schema and per-tool approval-policy validation, legacy step messages unchanged |
+| core | `ToolSchemaTest` | 5 | JSON Schema generation from records (required/optional, enum, array, numeric/string bounds), validator violations, typed `ToolDefinition` registry and context-only compatibility view |
+| core | `MockAgentModelTest` | 2 | deterministic lookup -> refund -> structured JSON answer policy, ineligible lookup and denied-refund feedback paths |
+| core | `OpenAiCompatibleToolCallingModelTest` | 3 | native `tools`/`tool_calls` encoding, assistant tool-call + `tool` message replay, final answer parsing + usage fallback, retryable/permanent `LlmException`, missing-key failure (local `HttpServer` stub) |
 | core | `ExpressionsTest` | 7 | approval condition, scalar/nested/structured rendering, missing property fails, non-boolean condition fails, SpEL sandbox blocks type references and method calls, validation at registration |
 | core | `RetryPolicyTest` | 5 | exponential growth, cap, jitter after cap, defaults, zero delay |
 | core | `LlmExecutorTest` | 5 | code-fence stripping, JSON expectation, retryability propagation, non-retryable template errors |
@@ -854,7 +859,7 @@ signs real RS256 bearer tokens.
 | core | `WeftPropertiesTest` | 2 | compact-constructor defaults and normalisation of blank/invalid values |
 | core | `PrincipalTest` | 3 | subject required/bounded, role normalisation (`ROLE_` stripped, case, trim, blank rejected), role matching |
 | starter | `AgentToolAopTest` | 3 | `@AgentTool` discovered and invoked through the Spring proxy, aspect records counter + timer by tool/outcome, failures counted as errors with retryability kept, `weft.aop.enabled=false` runs tools without metrics |
-| starter | `AgentToolScannerTest` | 4 | method-name fallback + explicit name, invalid signature fails startup, private/final methods rejected, duplicate tool names across beans rejected |
+| starter | `AgentToolScannerTest` | 5 | method-name fallback + explicit name, legacy context-only signature, typed `(Args, StepContext)` tool with generated schema + argument conversion, private/final methods rejected, duplicate tool names across beans rejected |
 | starter | `WeftAutoConfigurationTest` | 6 | all engine beans present from a plain context with bound defaults, `openai` provider selected, custom `LlmProvider` replaces both built-ins, user `Clock`/`JsonCodec`/`ToolRegistry` override and validator sees user registry, `weft.enabled=false` registers nothing, no `MeterRegistry` bean still starts (`SimpleMeterRegistry` fallback), zero-event counters pre-registered at 0 |
 | starter | `WeftWebAutoConfigurationTest` | 5 | web layer on by default, `weft.http.enabled=false` removes all web beans, back-off without core services, user controller wins, back-off outside servlet web apps |
 | starter | `ApiKeyInterceptorTest` | 5 | writes without/with wrong key rejected with JSON error; header and Bearer accepted; reads always allowed |
@@ -867,7 +872,11 @@ signs real RS256 bearer tokens.
 | demo | `SecurityIT` | 5 | public assets/health/demo + bundled `/weft/` assets vs JSON 401 with request id and the no-`WWW-Authenticate` Ajax 401, wrong password 401, endpoint role gates (finance cannot submit, requester cannot register workflows, admin can, Prometheus requires admin), full two-approver HTTP flow with approval-policy fields, `403 ROLE_REQUIRED` for requester and SoD blocking self-approval, reviewer rejection over HTTP |
 | demo | `JwtSecurityIT` | 2 | OAuth2 resource-server mode with embedded JWKS + real RS256 tokens: 401 JSON envelope/no Basic challenge, malformed token, `roles`/`groups`/`scope` claims to endpoint roles, `403 FORBIDDEN` for wrong role, Prometheus ADMIN-only, two-approver flow using JWT subjects for `ROLE_REQUIRED`/quorum, `SELF_APPROVAL_FORBIDDEN` when a RUNNER+REVIEWER submits their own run |
 | demo | `ManualRetryIT` | 3 | admin-only retry (401 anonymous, 403 requester/finance, 404 unknown run), failed HTTP step retried with `attempt` kept and `maxAttempts` raised until it succeeds and continues, `409 RUN_NOT_FAILED`/`NO_FAILED_STEP`, rejected approval retried into a fresh decision round (prior events kept), `step.retry_requested` payload and `weft_steps_manual_retries_total` |
-| demo | `MultiInstanceIT` | 1 | two full app contexts on one PostgreSQL: cross-instance lease takeover, fenced stale completion, 12-run batch with no duplicate refunds, approval parked on one instance decided through the other |
+| demo | `AgentEngineIT` | 13 | deterministic durable agent loop with scripted model + worker disabled: lease-expiry takeover reuses idempotency key (2 invocations, 1 ledger side effect), park/resume, approval expiry feedback, `maxTurns` + manual retry reset, loop detection, `maxToolCalls`, token/cost budgets, invalid/unknown/tool-error feedback, schema correction, fatal invalid output |
+| demo | `AgentIT` | 2 | full HTTP `support-agent`: two-person tool-call approval (role gate, `toolCallId` mismatch `409`, partial quorum, replay/conflict, policy fields on the step) -> one refund -> schema output + reply + stats; denial fed back -> run `SUCCEEDED` with `status: blocked`, zero refunds |
+| demo | `AgentEvalIT` | 1 (30 scenarios) | 30 end-to-end scenarios: 12 issued, 6 denied, 4 over-amount 422s, 3 zero-amount schema failures, 5 unknown-order lookup failures; asserts outcomes, output schema, tool-call states, reply, ledger = 12 |
+| demo | `AgentVsWorkflowEvalIT` | 1 (60 runs) | same 30 scenarios through `support-agent` and `refund-triage`: agent 30/30 task-correct vs fixed 29/30, 30/30 vs 13/30 succeeded, refunds 12 vs 13 (one wrong), token/latency comparison |
+| demo | `MultiInstanceIT` | 3 | two full app contexts on one PostgreSQL: cross-instance lease takeover, fenced stale completion, 12-run batch with no duplicate refunds, approval parked on one instance decided through the other; `support-agent` approval resumed across instances with one refund; `RUNNING` agent tool call taken over with the same idempotency key (one side-effect write) and stalled worker fenced |
 | demo | `ApiKeySecurityIT` | 1 | legacy starter-only mode (`weft.security.enabled=false` + Boot security excluded): `weft.api-key` gates writes, reads/stats/dashboard stay open, `X-Request-Id` present |
 
 ## Known limitations and what I'd build next

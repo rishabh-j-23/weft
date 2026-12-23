@@ -2,7 +2,13 @@
 
 [![CI](https://github.com/rishabh-j-23/weft/actions/workflows/ci.yml/badge.svg)](https://github.com/rishabh-j-23/weft/actions/workflows/ci.yml)
 
-**A durable execution framework for AI agents — crash-safe workflows in Java 21 + Spring Boot + PostgreSQL.**
+**A durable execution framework for AI agents - crash-safe workflows in Java 21 + Spring Boot + PostgreSQL.**
+
+> **Proof at a glance:** durable `agent` step with a persisted tool-calling loop, per-tool-call human approvals and
+> guardrails · **160 tests, 0 failures** (unit + auto-config + Testcontainers crash matrix + two-instance takeover)
+> · **30/30** agent scenarios correct vs **29/30** for the fixed workflow · live kill/restart while parked at a
+> tool-call approval resumes and issues exactly one refund · [benchmarks](docs/BENCHMARKS.md) ·
+> [2-minute demo script](docs/DEMO.md) · [deploy guide](docs/DEPLOY.md)
 
 Weft is a Spring Boot starter plus a small engine for AI-agent style workflows: sequential `llm`, `http`,
 `approval`, Java `tool`, and durable **`agent`** steps that survive process crashes, retry transient failures with
@@ -83,7 +89,11 @@ HTTP Basic, Bearer/JWT tokens, the legacy API key, or open/unsecured apps.
 - **Manage runs:** submit any workflow with JSON input and `Idempotency-Key`, filter/search runs, inspect steps,
   attempt history, outputs, LLM usage, step outputs, errors, and the append-only audit log.
 - **Manage approvals:** policy banner from the run snapshot (eligible roles, distinct-approver quorum, separation
-  of duties, timeout), vote list with subjects/roles, comment + approve/reject actions.
+  of duties, timeout), vote list with subjects/roles, comment + approve/reject actions - including dynamic
+  per-tool-call approvals on a parked `agent` step (the step exposes the pending tool call's policy).
+- **Inspect agent runs:** an agent panel per `AGENT` step with model, turns, tool-call count, token/cost usage,
+  final output, each durable tool call (arguments, idempotency key, status, approval prompt/votes/decider, result or
+  error) and the persisted transcript.
 - **Manage failures:** retry the failed step of a `FAILED` run (ADMIN) right from the inspector.
 - **Manage workflows:** inspect definitions, JSON editor to register/update a workflow version, start from a
   template.
@@ -253,6 +263,15 @@ What the engine guarantees (and what the tests exercise):
 
 The engine does **not** let the model adapter own the loop: there is no hidden in-memory transcript, so restarting
 a worker (or routing an approval to another instance) resumes from PostgreSQL with the persisted idempotency keys.
+Live dashboard screenshots (headless Chrome against the running demo, captured during verification):
+
+<table>
+<tr>
+<td width="33%"><img src="docs/screenshots/07-agent-awaiting-approval.png" alt="Agent step parked mid-loop for a two-person tool-call approval: policy chips, tool calls with idempotency keys, transcript"></td>
+<td width="33%"><img src="docs/screenshots/08-agent-completed.png" alt="Completed agent step: schema-validated final output, both approvals, succeeded refund tool call with result"></td>
+<td width="33%"><img src="docs/screenshots/09-agent-denied.png" alt="Denied tool call: reviewer rejection fed back to the model, run completes with status blocked and no refund"></td>
+</tr>
+</table>
 
 ### Approval policies
 
@@ -369,8 +388,8 @@ flowchart LR
 | **Modern Java 21 / Spring** | Records for configs, inputs, outputs, approval votes, and API views; virtual threads for the web tier and step execution; `RestClient`; `JdbcClient` + `TransactionTemplate`; auto-configuration with conditional beans; `@DefaultValue` record binding; Spring AOP; `SmartInitializingSingleton`; Spring Security; Testcontainers; multi-module Maven. |
 | **Observability** | Request-id correlated logs; Micrometer counters/timers for runs, attempts, retries, lease expiries, approvals (requested, decisions, **votes**), LLM tokens/cost, `@AgentTool` calls, and `weft.agent.*` (turns, tool calls/duration, tool-call approvals, guardrails, completions); per-step agent timeline in the API/dashboard; provisioned Grafana dashboard; health/readiness probes. |
 | **Audit trail** | Ordered `events[]`, per-attempt history, and per-step `approvalDecisions[]` (subject, roles at decision time, decision, comment, timestamp) through the API and dashboard. |
-| **Eval & live crash evidence** | 30-scenario end-to-end `support-agent` evaluation (`AgentEvalIT`, results in `loadtest/results/agent-eval.json`), protocol-level OpenAI adapter tests, and live kill/restart experiments D/E while the agent is parked mid-loop (`loadtest/agent-chaos.mjs`, results in `loadtest/results/agent-chaos-*.json`). |
-| **CI, releases & consumer proof** | GitHub Actions: `mvn verify` (unit + auto-config + Testcontainers integration + two-instance tests) and Docker image build; tag-triggered publishing to GitHub Packages; a separate expense-approval app consumes the starter artifacts. |
+| **Eval, comparison & live crash evidence** | 30-scenario end-to-end `support-agent` evaluation (`AgentEvalIT`), same 30 scenarios through the fixed `refund-triage` workflow for comparison (`AgentVsWorkflowEvalIT`), protocol-level OpenAI adapter tests, and live kill/restart experiments D/E while the agent is parked mid-loop (`loadtest/agent-chaos.mjs`). Raw results in `loadtest/results/{agent-eval,agent-vs-workflow,agent-chaos-*}.json`. |
+| **CI, releases & consumer proof** | GitHub Actions: `mvn verify` (unit + auto-config + Testcontainers integration + two-instance tests, JaCoCo coverage and agent-eval artifacts uploaded) and Docker image build; tag-triggered publishing to GitHub Packages; a separate expense-approval app consumes the starter artifacts. |
 | **Demo systems included** | A simulated CRM (optional transient 503s, optional latency) and an idempotent refunds service, so the demo runs offline. |
 | **No-dependency load & chaos tooling** | `loadtest/loadtest.mjs` and `loadtest/chaos.mjs` (Node 18+; Basic-auth aware), raw results committed under `loadtest/results/`. |
 
@@ -429,6 +448,22 @@ Earlier unsecured builds measured 75–81 runs/s; the difference is not a contro
 | **B. Hard kill mid-step** | `crash-probe`'s 9 s slow `http` step was `RUNNING` when the container was killed. After restart, attempt 1 was marked `LEASE_EXPIRED` (10.0 s), the step was re-queued and ran as attempt 2 (9.1 s), then `SUCCEEDED`. Prometheus: `weft_steps_attempts_total{outcome="lease_expired"} 1`. |
 | **C. Rewind a finished side-effecting step** | The DB was rewound to re-queue `issue_refund` of an already-succeeded run. The `@AgentTool` refund call replayed with the **same** `refundId` (`RF-F5EAA232`, `replayed: true`); the ledger still had **exactly 1 row** and the run succeeded again. |
 
+**Durable agent evaluation** (same 30 scenarios through two workflows, deterministic offline model; details in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md#30-scenario-end-to-end-evaluation-agentevalit) and
+[`loadtest/results/agent-vs-workflow.json`](loadtest/results/agent-vs-workflow.json)):
+
+| Workflow | Task-correct scenarios | Runs `SUCCEEDED` | Refunds issued | Human decisions | Turns / model steps | Tool calls | Est. tokens (in + out) | Est. cost (micros) | Suite |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `support-agent` (durable agent) | **30/30** | **30/30** | 12 | 38 | 85 | 55 | 38,384 + 6,218 | 9,484 | 8.6 s |
+| `refund-triage` (fixed workflow) | 29/30 | 13/30 | 13 (one wrong) | 31 | 43 | 50 | 3,963 + 1,657 | 1,590 | 5.8 s |
+
+The fixed workflow is cheaper and simpler for the happy path, but it hard-fails on every denial and tool error
+(17/30 runs `FAILED`) and auto-refunded a low-amount request that the scenario expected a human to deny, because
+its approval gate is amount-based. The agent asks for approval per tool call, validates arguments, and feeds
+denials and tool errors back to the model, so all 30 runs finish with a schema-valid outcome. With a real LLM the
+agent's token/cost advantage would narrow; the numbers here are mock estimates and a real-LLM benchmark is still
+the honest gap.
+
 **Honest limits of these numbers:** the default LLM is the in-process mock (~0 ms), so real LLM latency/cost are
 not measured; the demo CRM/refund endpoints add ~20 ms of simulated latency each, and tool calls add a local HTTP
 round trip back into the demo plus AOP instrumentation; the load generator authenticates every request and polls
@@ -439,7 +474,7 @@ SQL-simulated crash window, not a live kill between the remote call and commit. 
 
 ## Tests
 
-**157 tests in the weft reactor, 0 failures** (`./mvnw test`), plus **4 integration tests** in the separate
+**160 tests in the weft reactor, 0 failures** (`./mvnw test`), plus **4 integration tests** in the separate
 consumer app. Weft integration tests start a real PostgreSQL 16 container with Testcontainers (same
 `postgres:16-alpine` image as Compose); `MultiInstanceIT` starts **two complete application contexts** against one
 database, and `JwtSecurityIT` runs an embedded JWKS endpoint and real RS256 tokens through the OAuth2 resource
@@ -486,7 +521,7 @@ server filter chain.
   - `WeftJwtAuthenticationConverterTest` (3): `roles`/`groups`/`scope`/`scp` claims become `ROLE_*` authorities;
     space-separated and array claims; preferred-username fallback.
   - `SecurityContextPrincipalResolverTest` (2): authenticated principal mapping, anonymous/missing → null.
-- **`weft-demo` (51 integration tests with real PostgreSQL):**
+- **`weft-demo` (54 integration tests with real PostgreSQL):**
   - `AgentEngineIT` (13): deterministic durable-agent tests with a scripted `ToolCallingModel` and the worker
     disabled - a `RUNNING` tool call reclaimed after lease expiry re-executes with the same idempotency key (2 tool
     invocations, 1 ledger side effect), external approval parks/resumes, expired approval is fed back, `maxTurns`
@@ -502,6 +537,11 @@ server filter chain.
     12 issued (two-person approval), 6 denied, 4 over-amount refund-tool 422s, 3 schema-invalid zero amounts,
     5 unknown-order lookup failures; asserts outcomes, schema-valid output, tool-call states, reply step, and a
     ledger count equal to the 12 issued refunds. Raw results: `loadtest/results/agent-eval.json`.
+  - `AgentVsWorkflowEvalIT` (1 test, **30 scenarios x 2 workflows = 60 runs**): runs the same scenarios through
+    `support-agent` and `refund-triage`, asserting agent 30/30 task-correct vs fixed 29/30 (the fixed workflow
+    auto-refunds a low-amount request the scenario expected a human to deny), 30/30 vs 13/30 runs `SUCCEEDED`,
+    12 vs 13 refunds, and recording turns, tool calls, tokens and cost. Raw results:
+    `loadtest/results/agent-vs-workflow.json`.
   - `EngineIT` (11): drives the lifecycle directly - durable parking/resume with the real two-approver policy,
     rejection, lease expiry + **fencing** of a stale worker's late success/failure, final-attempt expiry failure,
     approval timeout, retryable vs non-retryable failure and backoff, workflow snapshot immutability, idempotency
@@ -528,9 +568,12 @@ server filter chain.
     requester/finance 403), attempt counter kept while the budget grows (`maxAttempts` 1→2→3), CRM 503s retried
     until success followed by remaining steps, `409 RUN_NOT_FAILED` / `NO_FAILED_STEP` / `404 RUN_NOT_FOUND`, and
     a rejected approval step retried into a fresh decision round with prior audit events kept.
-  - `MultiInstanceIT` (1): two full app instances on one PostgreSQL — cross-instance lease takeover, fenced stale
-    completion (`weft_steps_stale_completions`), a 12-run batch with no duplicate refunds, approval parked on one
-    instance decided through the other.
+  - `MultiInstanceIT` (3): two full app instances on one PostgreSQL - cross-instance lease takeover and fenced
+    stale completion, a 12-run batch with no duplicate refunds, approval parked on one instance decided through
+    the other; plus for `support-agent`: the tool-call approval parked on one instance resumed by the other with
+    exactly one refund, and a `RUNNING` agent tool call taken over by the other instance with the same persisted
+    idempotency key (one side-effect write for two tool invocations) while the stalled worker's late result is
+    fenced out.
   - `ApiKeySecurityIT` (1): legacy API-key mode (security starter disabled) still works for starter-only users.
 - **`weft-expense-approval` (4 integration tests, separate repository, no weft source):** low-value claim needs
   only manager approval (finance stage `SKIPPED`), high-value claim needs manager then finance with self-approval
@@ -778,11 +821,13 @@ weft-demo/                      sample Spring Boot app built on both starters (e
                                 get_order / issue_refund_for_order), typed records, ToolNames
     DemoController, DemoData, DemoOrder, DemoRefundStore (contributes refundsInLedger to /api/stats)
   src/main/resources/           application.yml, logback-spring.xml, static/ demo dashboard (sign-in, vote progress, Ops console link)
-  src/test/java/dev/weft/       EngineIT, ApprovalAuthorizationIT, AgentEngineIT, AgentIT, AgentEvalIT, EndToEndIT,
-                                SecurityIT, JwtSecurityIT, ManualRetryIT, MultiInstanceIT, ApiKeySecurityIT + support
+  src/test/java/dev/weft/       EngineIT, ApprovalAuthorizationIT, AgentEngineIT, AgentIT, AgentEvalIT,
+                                AgentVsWorkflowEvalIT, EndToEndIT, SecurityIT, JwtSecurityIT, ManualRetryIT,
+                                MultiInstanceIT, ApiKeySecurityIT + Testcontainers support
 loadtest/                       loadtest.mjs, chaos.mjs, agent-chaos.mjs (Basic-auth aware), results/*.json (raw evidence)
 ops/                            prometheus.yml (HTTP Basic for the admin scrape), Grafana provisioning + 30-panel dashboard
-docs/                           ARCHITECTURE.md, INTERNALS.md, API.md, BENCHMARKS.md, DEMO.md, screenshots/
+docs/                           ARCHITECTURE.md, INTERNALS.md, API.md, BENCHMARKS.md, DEPLOY.md, DEMO.md, screenshots/
+render.yaml, fly.toml, railway.json   one-command deploy configs for the demo (see docs/DEPLOY.md)
 docker-compose.yml, Dockerfile, Makefile, .env.example, mvnw
 ```
 
@@ -798,7 +843,8 @@ levels, and has its own tests and README.
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module map, state machines, SQL, fencing, worker path, approval authorization, security architecture, Java DSL + `@AgentTool` execution, auto-configuration, decisions and limitations |
 | [docs/INTERNALS.md](docs/INTERNALS.md) | Code-level walkthrough: startup order, bean graph, request/worker paths, transaction and fencing protocol, approval decision internals, security filter chain, tool proxy/AOP mechanics, data shapes, extension recipes, debugging playbook, invariants |
 | [docs/API.md](docs/API.md) | Every endpoint, bundled `/weft/` dashboard, Java DSL/tool API, approval policy fields, Spring Security modes, workflow JSON schema, expressions, statuses, events, error codes, metrics, properties |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Method (including the Basic-auth performance note), raw results, crash experiments A/B/C/D/E (including the live agent-approval kill/restart), 30-scenario agent evaluation, database footprint, caveats |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Method (including the Basic-auth performance note), raw results, crash experiments A/B/C/D/E (including the live agent-approval kill/restart), 30-scenario agent evaluation, agent-vs-fixed-workflow comparison, database footprint, caveats |
+| [docs/DEPLOY.md](docs/DEPLOY.md) | Deploy the demo with Render Blueprint, Railway, Fly.io or Docker + Neon: env vars, smoke test, public-demo notes |
 | [docs/DEMO.md](docs/DEMO.md) | 2-minute demo recording script (submit -> tool approval -> agent timeline -> denial path) and a short blog-post outline |
 
 ## License

@@ -437,12 +437,47 @@ against a local `HttpServer` stub, asserting native `tools`/`tool_calls` encodin
 message replay, final answer parsing, usage fallback and retryable/permanent error mapping (3 unit tests). No real
 LLM endpoint is called in the test suite.
 
+Live multi-instance agent cases are covered by `MultiInstanceIT`: an approval parked on instance A is resumed by
+instance B with one refund; a `RUNNING` agent tool call on instance A (side effect recorded) has its lease forced
+to expire, instance B takes over attempt 2 with the same persisted idempotency key, records no second side effect,
+completes the run, and the stalled worker's late completion is fenced (`weft_steps_stale_completions`).
+
+### Agent vs fixed workflow - same 30 scenarios
+
+`AgentVsWorkflowEvalIT` runs the same 30 scenarios through the fixed `refund-triage` workflow (triage LLM ->
+`lookup_order` -> amount-based approval -> `issue_refund` -> reply) and through `support-agent`, resetting the
+refund ledger between the two batches. Raw results:
+[`loadtest/results/agent-vs-workflow.json`](../loadtest/results/agent-vs-workflow.json).
+
+| Workflow | Task-correct | Runs `SUCCEEDED` | Runs `FAILED` | Refunds | Human decisions | Turns / model steps | Tool calls | Est. tokens (in + out) | Est. cost (micros) | Batch time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `support-agent` (durable agent) | **30/30** | **30/30** | 0 | 12 | 38 | 85 | 55 | 38,384 + 6,218 | 9,484 | 8.6 s |
+| `refund-triage` (fixed workflow) | 29/30 | 13/30 | 17 | 13 | 31 | 43 | 50 | 3,963 + 1,657 | 1,590 | 5.8 s |
+
+Reading the table honestly:
+
+- **Correctness:** 5 of the 6 human-denial scenarios in `refund-triage` had an amount over INR 250, so they parked
+  at the amount-based approval step and were rejected (`FAILED`, no refund). The low-amount denial (INR 199,
+  scenario E14) skipped the approval step by design of that workflow and auto-refunded - the single wrong outcome.
+  The agent applies its approval policy per tool call, so every refund requires the two human approvers regardless
+  of amount; rejection is fed back and the run still finishes with `blocked`.
+- **Graceful degradation:** all 17 fixed-workflow failures are hard `FAILED` runs (6 rejections, 4 refund-service
+  422s on over-amounts, 3 refund-service 422s on zero amounts, 5 lookup 404s). With the agent, tool errors and
+  invalid arguments become `tool` messages and every run completes `SUCCEEDED` with a schema-valid outcome and no
+  incorrect refund.
+- **Cost of agency:** the agent is ~6x more expensive in estimated tokens and ~1.5x slower on this batch, because
+  it re-sends the transcript and tool schemas every turn and runs an extra model turn after tool results. That is
+  the trade-off: pay more tokens/latency for per-call policy, argument validation and recovery instead of a
+  brittle linear workflow. Real-LLM pricing would change the absolute numbers; the mock numbers only isolate
+  orchestration behaviour.
+
 Result at the time of writing: `AgentEngineIT` **13/13**, `AgentIT` **2/2**, `AgentEvalIT` **30/30 scenarios**,
-full reactor **157 tests, 0 failures** (`./mvnw test`). What this does **not** show: throughput, latency or cost of
-the agent loop against a real LLM, behaviour under concurrent agents contending for the same approval, or
-token/latency distributions - the scripted model has fixed usage, and the mock model is deterministic and local.
-The `weft.agent.*` timers and counters exist so those measurements can be collected from a real deployment with
-Prometheus.
+`AgentVsWorkflowEvalIT` **60/60 runs asserted** (30 agent + 30 fixed), `MultiInstanceIT` **3/3** (including
+cross-instance agent approval and running-tool-call takeover), full reactor **160 tests, 0 failures**
+(`./mvnw test`). What this does **not** show: throughput, latency or cost of the agent loop against a real LLM,
+behaviour under concurrent agents contending for the same approval, or token/latency distributions - the
+scripted model has fixed usage, and the mock model is deterministic and local. The `weft.agent.*` timers and
+counters exist so those measurements can be collected from a real deployment with Prometheus.
 
 ## Crash experiment D - hard kill while the agent is parked mid-loop for a tool-call approval
 
