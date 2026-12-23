@@ -13,7 +13,13 @@ public enum StepType {
      * annotated with {@code @AgentTool}). Only the tool reference is persisted in the
      * workflow definition; the Java code stays in the application.
      */
-    TOOL("tool");
+    TOOL("tool"),
+    /**
+     * Durable bounded tool-calling loop. The model may request registered tools over
+     * multiple turns; transcript, tool calls, decisions and usage are persisted so the
+     * step survives crashes and parks for per-tool-call human approvals.
+     */
+    AGENT("agent");
 
     private final String wire;
 
@@ -36,6 +42,7 @@ public enum StepType {
             case "http" -> HTTP;
             case "approval" -> APPROVAL;
             case "tool" -> TOOL;
+            case "agent" -> AGENT;
             default -> throw new IllegalArgumentException("Unknown step type: " + value);
         };
     }

@@ -4,10 +4,13 @@ import dev.weft.common.JsonCodec;
 import dev.weft.engine.Advancer;
 import dev.weft.engine.StepResult;
 import dev.weft.workflow.StepDefinition;
+import java.util.Map;
 
 /**
- * Runs a {@code TOOL} step by looking up its handler in the {@link ToolRegistry},
- * timing the invocation, and normalising the return value into plain JSON values.
+ * Runs a tool by looking up its registered definition, timing the invocation, and
+ * normalising the return value into plain JSON values. Classic tool steps call
+ * {@link #execute(StepDefinition, StepContext)}; agent steps call
+ * {@link #executeTool(String, Map, StepContext)} with model-supplied arguments.
  */
 public class ToolExecutor {
 
@@ -20,14 +23,17 @@ public class ToolExecutor {
     }
 
     public StepResult execute(StepDefinition definition, StepContext context) {
-        String toolName = definition.effectiveToolName();
-        StepHandler handler = registry.find(toolName)
+        return executeTool(definition.effectiveToolName(), Map.of(), context);
+    }
+
+    public StepResult executeTool(String toolName, Map<String, Object> arguments, StepContext context) {
+        ToolDefinition definition = registry.findDefinition(toolName)
                 .orElseThrow(() -> new ToolException("No tool handler registered for '" + toolName + "'", false));
 
         long started = System.nanoTime();
         Object raw;
         try {
-            raw = handler.execute(context);
+            raw = definition.invoke(context, arguments == null ? Map.of() : arguments);
         } catch (ToolException e) {
             throw e;
         } catch (InterruptedException e) {

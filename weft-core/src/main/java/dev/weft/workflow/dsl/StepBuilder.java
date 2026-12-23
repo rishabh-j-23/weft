@@ -1,5 +1,6 @@
 package dev.weft.workflow.dsl;
 
+import dev.weft.workflow.AgentConfig;
 import dev.weft.workflow.ApprovalConfig;
 import dev.weft.workflow.HttpConfig;
 import dev.weft.workflow.LlmConfig;
@@ -12,6 +13,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Consumer;
 
 /**
  * Fluent builder for one workflow step. A step has exactly one action
@@ -36,6 +38,7 @@ public final class StepBuilder {
     private Integer requiredApprovals;
     private Boolean separationOfDuties;
     private ToolConfig tool;
+    private AgentConfig agent;
 
     public StepBuilder(String key) {
         this.key = key;
@@ -167,16 +170,48 @@ public final class StepBuilder {
         return this;
     }
 
+    /* ---------------------------------------------------------------- agent */
+
+    /**
+     * Durable bounded tool-calling loop configured through a fluent builder.
+     *
+     * <pre>{@code
+     * .step("resolve", s -> s.agent(a -> a
+     *         .system("You are a careful support agent.")
+     *         .prompt("Resolve the refund for order {{ input.orderId }}")
+     *         .tools("get_order", "issue_refund")
+     *         .toolApproval("issue_refund", new ApprovalConfig("Approve refund?", 3600))
+     *         .maxTurns(8)
+     *         .maxToolCalls(12)))
+     * }</pre>
+     */
+    public StepBuilder agent(Consumer<AgentConfig.Builder> customizer) {
+        Objects.requireNonNull(customizer, "agent customizer");
+        AgentConfig.Builder builder = AgentConfig.builder();
+        customizer.accept(builder);
+        return agent(builder.build());
+    }
+
+    public StepBuilder agent(AgentConfig config) {
+        claim(StepType.AGENT);
+        this.agent = Objects.requireNonNull(config, "agent config");
+        return this;
+    }
+
+    public StepBuilder agent(String system, String prompt, String... tools) {
+        return agent(AgentConfig.builder().system(system).prompt(prompt).tools(tools).build());
+    }
+
     public StepDefinition build() {
         if (type == null) {
             throw new IllegalStateException("Step '" + key
-                    + "' needs one of llm(...), http(...), approval(...), or tool(...)");
+                    + "' needs one of llm(...), http(...), approval(...), or tool(...) (or agent(...))");
         }
         ApprovalConfig effectiveApproval = approval;
         if (approval != null && (approverRoles != null || requiredApprovals != null || separationOfDuties != null)) {
             effectiveApproval = approval.with(approverRoles, requiredApprovals, separationOfDuties);
         }
-        return new StepDefinition(key, name, type, when, retry, llm, http, effectiveApproval, tool);
+        return new StepDefinition(key, name, type, when, retry, llm, http, effectiveApproval, tool, agent);
     }
 
     private void claim(StepType next) {

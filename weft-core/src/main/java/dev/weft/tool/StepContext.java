@@ -7,12 +7,16 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * Typed, read-only view of a run handed to a tool step.
+ * Typed, read-only view of a run handed to a tool step or an agent tool call.
  *
  * <p>Tools read run input ({@link #input(Class)}, {@link #input(String, Class)}) and
  * outputs committed by earlier steps ({@link #output(String, Class)}) as their own
  * Java types (records/POJOs) through Jackson. Everything is a snapshot: a tool can
  * never mutate the persisted run context directly.
+ *
+ * <p>Classic tool steps use {@link #idempotencyKey()} = {@code <runId>:<stepKey>}.
+ * Agent tool calls get one stable key per call:
+ * {@code <runId>:<stepKey>:<toolCallId>}, persisted before the tool runs.
  */
 public final class StepContext {
 
@@ -25,10 +29,19 @@ public final class StepContext {
     private final Map<String, Object> input;
     private final Map<String, Object> outputs;
     private final String baseUrl;
+    private final String toolCallId;
+    private final String toolName;
+    private final String idempotencyKey;
 
     public StepContext(JsonCodec json, UUID runId, String workflowName, int workflowVersion,
                        String stepKey, int attempt, Map<String, Object> input,
                        Map<String, Object> outputs, String baseUrl) {
+        this(json, runId, workflowName, workflowVersion, stepKey, attempt, input, outputs, baseUrl, null, null);
+    }
+
+    public StepContext(JsonCodec json, UUID runId, String workflowName, int workflowVersion,
+                       String stepKey, int attempt, Map<String, Object> input,
+                       Map<String, Object> outputs, String baseUrl, String toolCallId, String toolName) {
         this.json = json;
         this.runId = runId;
         this.workflowName = workflowName;
@@ -38,6 +51,9 @@ public final class StepContext {
         this.input = input == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(input));
         this.outputs = outputs == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(outputs));
         this.baseUrl = baseUrl;
+        this.toolCallId = toolCallId;
+        this.toolName = toolName;
+        this.idempotencyKey = runId + ":" + stepKey + (toolCallId == null || toolCallId.isBlank() ? "" : ":" + toolCallId);
     }
 
     public UUID runId() {
@@ -64,13 +80,20 @@ public final class StepContext {
         return baseUrl;
     }
 
+    public String toolCallId() {
+        return toolCallId;
+    }
+
+    public String toolName() {
+        return toolName;
+    }
+
     /**
-     * Stable key for this step within this run ({@code <runId>:<stepKey>}). Identical on
-     * every retry and after crash recovery, which makes it suitable as an
-     * Idempotency-Key for downstream side effects.
+     * Stable key for this call. Identical on every retry and after crash recovery,
+     * which makes it suitable as an Idempotency-Key for downstream side effects.
      */
     public String idempotencyKey() {
-        return runId + ":" + stepKey;
+        return idempotencyKey;
     }
 
     public Map<String, Object> input() {

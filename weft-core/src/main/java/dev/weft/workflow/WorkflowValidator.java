@@ -4,6 +4,7 @@ import dev.weft.api.ApiException;
 import dev.weft.engine.Expressions;
 import dev.weft.tool.ToolRegistry;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -67,7 +68,7 @@ public class WorkflowValidator {
                 fail("duplicate step key: " + step.key());
             }
             if (step.type() == null) {
-                fail(where + " is missing a type (llm, http, approval, or tool)");
+                fail(where + " is missing a type (llm, http, approval, tool, or agent)");
             }
             validateCondition(step.when(), where + ".when");
             validateRetry(step.effectiveRetry(), where + ".retry");
@@ -77,6 +78,7 @@ public class WorkflowValidator {
                 case HTTP -> validateHttp(step, where);
                 case APPROVAL -> validateApproval(step, where);
                 case TOOL -> validateTool(step, where);
+                case AGENT -> validateAgent(step, where);
             }
             index++;
         }
@@ -94,6 +96,9 @@ public class WorkflowValidator {
         }
         if (step.type() != StepType.TOOL && step.tool() != null) {
             fail(where + ".tool is only valid for a tool step");
+        }
+        if (step.type() != StepType.AGENT && step.agent() != null) {
+            fail(where + ".agent is only valid for an agent step");
         }
     }
 
@@ -180,31 +185,115 @@ public class WorkflowValidator {
     }
 
     private void validateApproval(StepDefinition step, String where) {
-        ApprovalConfig approval = step.approval();
+        validateApprovalPolicy(step.approval(), where + ".approval");
+    }
+
+    /**
+     * Shared validation for step-level approvals and dynamic per-tool-call approval
+     * policies. {@code label} is the dotted path used in error messages, e.g.
+     * {@code step 'gate'.approval} or {@code step 'resolve'.agent.toolApprovals[issue_refund]}.
+     */
+    private void validateApprovalPolicy(ApprovalConfig approval, String label) {
         int timeout = approval == null ? 3600 : approval.timeoutOrDefault();
         if (timeout < 1 || timeout > 2_592_000) {
-            fail(where + ".approval.timeoutSeconds must be between 1 and 2592000");
+            fail(label + ".timeoutSeconds must be between 1 and 2592000");
         }
         if (approval == null) {
             return;
         }
-        validateTemplate(approval.description(), where + ".approval.description");
+        validateTemplate(approval.description(), label + ".description");
         var roles = approval.approverRolesOrEmpty();
         if (roles.size() > 10) {
-            fail(where + ".approval.approverRoles can list at most 10 roles");
+            fail(label + ".approverRoles can list at most 10 roles");
         }
         Set<String> seenRoles = new HashSet<>();
         for (String role : roles) {
             if (role == null || !APPROVAL_ROLE.matcher(role.trim()).matches()) {
-                fail(where + ".approval.approverRoles contains an invalid role name: " + role);
+                fail(label + ".approverRoles contains an invalid role name: " + role);
             }
             if (!seenRoles.add(role.trim().toUpperCase(java.util.Locale.ROOT))) {
-                fail(where + ".approval.approverRoles lists role '" + role.trim() + "' more than once");
+                fail(label + ".approverRoles lists role '" + role.trim() + "' more than once");
             }
         }
         int required = approval.effectiveRequiredApprovals();
         if (required < 1 || required > 10) {
-            fail(where + ".approval.requiredApprovals must be between 1 and 10");
+            fail(label + ".requiredApprovals must be between 1 and 10");
+        }
+    }
+
+    private void validateAgent(StepDefinition step, String where) {
+        AgentConfig agent = step.agent();
+        if (agent == null) {
+            fail(where + ".agent configuration is required for an agent step");
+        }
+        if (agent.prompt() == null || agent.prompt().isBlank()) {
+            fail(where + ".agent.prompt is required");
+        }
+        if (agent.temperature() != null && (agent.temperature() < 0 || agent.temperature() > 2)) {
+            fail(where + ".agent.temperature must be between 0 and 2");
+        }
+        if (agent.maxTokens() != null && (agent.maxTokens() < 1 || agent.maxTokens() > 16_384)) {
+            fail(where + ".agent.maxTokens must be between 1 and 16384");
+        }
+        validateTemplate(agent.system(), where + ".agent.system");
+        validateTemplate(agent.prompt(), where + ".agent.prompt");
+
+        List<String> allowedTools = agent.toolsOrEmpty();
+        if (allowedTools.size() > 24) {
+            fail(where + ".agent.tools can list at most 24 tools");
+        }
+        Set<String> seenTools = new HashSet<>();
+        for (String tool : allowedTools) {
+            if (tool == null || !TOOL_NAME.matcher(tool).matches()) {
+                fail(where + ".agent.tools contains an invalid tool name: " + tool);
+            }
+            if (!seenTools.add(tool)) {
+                fail(where + ".agent.tools lists tool '" + tool + "' more than once");
+            }
+            if (tools != null && !tools.contains(tool)) {
+                String available = tools.names().isEmpty() ? "none" : String.join(", ", tools.names());
+                fail(where + ".agent references unknown tool '" + tool + "' (registered tools: " + available + ")");
+            }
+        }
+
+        if (agent.maxTurns() != null && (agent.maxTurns() < 1 || agent.maxTurns() > 32)) {
+            fail(where + ".agent.maxTurns must be between 1 and 32");
+        }
+        if (agent.maxToolCalls() != null && (agent.maxToolCalls() < 0 || agent.maxToolCalls() > 128)) {
+            fail(where + ".agent.maxToolCalls must be between 0 and 128");
+        }
+        if (agent.maxTotalTokens() != null && agent.maxTotalTokens() < 1) {
+            fail(where + ".agent.maxTotalTokens must be at least 1");
+        }
+        if (agent.maxCostMicros() != null && agent.maxCostMicros() < 0) {
+            fail(where + ".agent.maxCostMicros must not be negative");
+        }
+        if (agent.maxIdenticalToolCalls() != null
+                && (agent.maxIdenticalToolCalls() < 1 || agent.maxIdenticalToolCalls() > 10)) {
+            fail(where + ".agent.maxIdenticalToolCalls must be between 1 and 10");
+        }
+
+        Map<String, Object> outputSchema = agent.outputSchema();
+        if (outputSchema != null) {
+            if (outputSchema.isEmpty()) {
+                fail(where + ".agent.outputSchema must not be empty");
+            }
+            Object schemaType = outputSchema.get("type");
+            if (schemaType != null && !"object".equals(schemaType)) {
+                fail(where + ".agent.outputSchema must describe a JSON object (type: object)");
+            }
+        }
+
+        for (Map.Entry<String, ApprovalConfig> entry : agent.toolApprovalsOrEmpty().entrySet()) {
+            String tool = entry.getKey();
+            if (tool == null || !(tool.equals("*") || TOOL_NAME.matcher(tool).matches())) {
+                fail(where + ".agent.toolApprovals contains an invalid tool key: " + tool);
+            }
+            if (!tool.equals("*") && !seenTools.contains(tool)) {
+                fail(where + ".agent.toolApprovals references tool '" + tool + "' which is not in agent.tools");
+            }
+            validateApprovalPolicy(entry.getValue(),
+                    where + ".agent.toolApprovals[" + tool + "]");
         }
     }
 

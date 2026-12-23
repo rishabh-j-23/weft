@@ -159,6 +159,19 @@ public class JsonCodec {
         });
     }
 
+    public <T> List<T> convertList(Object value, Class<T> elementType) {
+        if (value == null) {
+            return List.of();
+        }
+        try {
+            return mapper.convertValue(value,
+                    mapper.getTypeFactory().constructCollectionType(List.class, elementType));
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Unable to convert value to List<" + elementType.getSimpleName()
+                    + ">: " + rootMessage(e), e);
+        }
+    }
+
     private static String rootMessage(Throwable throwable) {
         Throwable current = throwable;
         while (current.getCause() != null && current.getCause() != current) {

@@ -9,14 +9,23 @@ public record StepDefinition(
         LlmConfig llm,
         HttpConfig http,
         ApprovalConfig approval,
-        ToolConfig tool) {
+        ToolConfig tool,
+        AgentConfig agent) {
 
     /**
-     * Convenience constructor for the three declarative step types (no tool config).
+     * Convenience constructor for the original declarative + tool step types.
+     */
+    public StepDefinition(String key, String name, StepType type, String when, RetryPolicy retry,
+                          LlmConfig llm, HttpConfig http, ApprovalConfig approval, ToolConfig tool) {
+        this(key, name, type, when, retry, llm, http, approval, tool, null);
+    }
+
+    /**
+     * Convenience constructor for the three original declarative step types (no tool/agent config).
      */
     public StepDefinition(String key, String name, StepType type, String when, RetryPolicy retry,
                           LlmConfig llm, HttpConfig http, ApprovalConfig approval) {
-        this(key, name, type, when, retry, llm, http, approval, null);
+        this(key, name, type, when, retry, llm, http, approval, null, null);
     }
 
     public String label() {
