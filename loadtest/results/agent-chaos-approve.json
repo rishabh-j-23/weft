@@ -1,0 +1,97 @@
+{
+  "afterRestart": {
+    "runId": "aafd70ad-f4b2-4ef2-a863-d255201d2a59",
+    "status": "WAITING_APPROVAL",
+    "resolveStatus": "WAITING_APPROVAL",
+    "agentStatus": "WAITING_TOOL_APPROVAL",
+    "pendingToolCallId": "call-2",
+    "samePendingTool": true,
+    "refundsInLedger": 0
+  }
+}
+{
+  "passed": true,
+  "checks": {
+    "runSucceeded": true,
+    "outputIssued": true,
+    "refundToolSucceeded": true,
+    "refundIdMatchesTool": true,
+    "idempotencyKeyStable": true,
+    "exactlyOneNewRefund": true,
+    "replySucceeded": true
+  },
+  "refundsBefore": 0,
+  "refundsAfter": 1,
+  "summary": {
+    "runId": "aafd70ad-f4b2-4ef2-a863-d255201d2a59",
+    "status": "SUCCEEDED",
+    "elapsedMs": 26142,
+    "resolveStatus": "SUCCEEDED",
+    "agentStatus": "COMPLETED",
+    "stopReason": "schema_output",
+    "turns": 3,
+    "toolCallCount": 2,
+    "finalOutput": {
+      "status": "issued",
+      "summary": "Refund for order ORD-2087 was processed under reference RF-A91F0F8F with status issued. The customer will see the amount within 5-7 business days.",
+      "refundId": "RF-A91F0F8F"
+    },
+    "toolCalls": [
+      {
+        "tool": "get_order",
+        "toolCallId": "call-1",
+        "idempotencyKey": "aafd70ad-f4b2-4ef2-a863-d255201d2a59:resolve:call-1",
+        "status": "SUCCEEDED",
+        "approvedBy": null,
+        "error": null,
+        "result": {
+          "item": "Python Crash Course",
+          "amount": 199,
+          "source": "demo-crm",
+          "orderId": "ORD-2087",
+          "currency": "INR",
+          "customerName": "Meera Iyer",
+          "eligibleForRefund": true
+        }
+      },
+      {
+        "tool": "issue_refund_for_order",
+        "toolCallId": "call-2",
+        "idempotencyKey": "aafd70ad-f4b2-4ef2-a863-d255201d2a59:resolve:call-2",
+        "status": "SUCCEEDED",
+        "approvedBy": "finance",
+        "error": null,
+        "result": {
+          "amount": 199,
+          "status": "issued",
+          "orderId": "ORD-2087",
+          "currency": "INR",
+          "refundId": "RF-A91F0F8F",
+          "replayed": false,
+          "ledgerTotal": 1
+        }
+      }
+    ],
+    "replyStatus": "SUCCEEDED",
+    "eventTypes": [
+      "run.created",
+      "step.queued",
+      "agent.started",
+      "agent.tool_call.requested",
+      "agent.turn",
+      "agent.tool_call.completed",
+      "agent.tool_call.requested",
+      "agent.turn",
+      "agent.tool_call.approval_requested",
+      "agent.tool_call.approval_vote_recorded",
+      "agent.tool_call.approved",
+      "agent.tool_call.completed",
+      "agent.turn",
+      "agent.completed",
+      "step.succeeded",
+      "step.queued",
+      "step.succeeded",
+      "run.succeeded"
+    ]
+  }
+}

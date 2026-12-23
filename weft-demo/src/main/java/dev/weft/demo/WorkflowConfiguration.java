@@ -1,9 +1,13 @@
 package dev.weft.demo;
 
 import dev.weft.demo.tools.ToolNames;
+import dev.weft.workflow.AgentConfig;
+import dev.weft.workflow.ApprovalConfig;
 import dev.weft.workflow.HttpConfig;
 import dev.weft.workflow.LlmConfig;
 import dev.weft.workflow.dsl.Workflow;
+import java.util.List;
+import java.util.Map;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -67,6 +71,67 @@ public class WorkflowConfiguration {
                                         + "({{ steps.lookup_order.output.item }}). Triage reason: "
                                         + "{{ steps.triage.output.reason }}. Refund tool result: "
                                         + "{{ steps.issue_refund.output }}.",
+                                0.2, 180, false)))
+                .build();
+    }
+
+    /**
+     * Durable tool-calling agent: the engine asks the model for one turn at a time,
+     * executes typed tools with persisted idempotency keys, parks the run for two human
+     * approvers (REVIEWER/FINANCE, never the requester) before the refund tool can run,
+     * feeds a denial back to the model instead of failing the run, validates the final
+     * JSON answer against a schema, and then drafts the customer reply.
+     */
+    @Bean
+    public Workflow supportAgent() {
+        return Workflow.named("support-agent")
+                .description("Durable tool-calling refund agent: get_order -> issue_refund_for_order "
+                        + "(two-person REVIEWER/FINANCE approval with separation of duties, denial fed back "
+                        + "to the model) -> schema-validated JSON answer -> customer reply.")
+                .step("resolve", s -> s
+                        .name("Resolve refund with durable agent")
+                        .retry(3, 300, 2.0, 2000)
+                        .agent(AgentConfig.builder()
+                                .system("You are a careful refund support agent. Use get_order to look up the order "
+                                        + "and issue_refund_for_order only when the order is eligible. Never invent "
+                                        + "order facts or refund ids. Finish by returning strict JSON with keys "
+                                        + "refundId, status and summary: "
+                                        + "{\"refundId\":\"RF-... or empty\",\"status\":\"issued|blocked|not_eligible|not_issued\","
+                                        + "\"summary\":\"one short sentence\"}.")
+                                .prompt("Customer: {{ input.customerName }}\nOrder: {{ input.orderId }}\n"
+                                        + "Refund amount (INR): {{ input.amount }}\nMessage: {{ input.message }}")
+                                .tools(ToolNames.GET_ORDER, ToolNames.ISSUE_REFUND_FOR_ORDER)
+                                .temperature(0.0)
+                                .maxTokens(400)
+                                .maxTurns(8)
+                                .maxToolCalls(6)
+                                .maxIdenticalToolCalls(2)
+                                .expectJson(true)
+                                .outputSchema(Map.of(
+                                        "type", "object",
+                                        "properties", Map.of(
+                                                "refundId", Map.of("type", "string"),
+                                                "status", Map.of("type", "string"),
+                                                "summary", Map.of("type", "string")),
+                                        "required", List.of("refundId", "status", "summary"),
+                                        "additionalProperties", false))
+                                .toolApproval(ToolNames.ISSUE_REFUND_FOR_ORDER, new ApprovalConfig(
+                                        "Approve the agent's refund of INR {{ input.amount }} for {{ input.orderId }}?",
+                                        3600,
+                                        List.of("REVIEWER", "FINANCE"),
+                                        2,
+                                        true))
+                                .build()))
+                .step("reply", s -> s
+                        .name("Draft customer reply from agent answer")
+                        .retry(2, 200, 2.0, 1000)
+                        .llm(new LlmConfig(null,
+                                "You are a warm, concise customer support agent. Write a 3-sentence email. "
+                                        + "Do not invent policies, amounts or refund ids that are not in the facts.",
+                                "Write the reply to {{ input.customerName }} about order {{ input.orderId }} "
+                                        + "({{ steps.resolve.output.summary }}). Agent outcome: "
+                                        + "{\"refundId\":\"{{ steps.resolve.output.refundId }}\","
+                                        + "\"status\":\"{{ steps.resolve.output.status }}\"}.",
                                 0.2, 180, false)))
                 .build();
     }

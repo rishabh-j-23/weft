@@ -1,0 +1,87 @@
+{
+  "afterRestart": {
+    "runId": "3e4234e6-8fa6-4b64-91f5-0da168d1386e",
+    "status": "WAITING_APPROVAL",
+    "resolveStatus": "WAITING_APPROVAL",
+    "agentStatus": "WAITING_TOOL_APPROVAL",
+    "pendingToolCallId": "call-2",
+    "samePendingTool": true,
+    "refundsInLedger": 1
+  }
+}
+{
+  "passed": true,
+  "checks": {
+    "runSucceeded": true,
+    "outputBlocked": true,
+    "emptyRefundId": true,
+    "refundToolDenied": true,
+    "noNewRefund": true,
+    "replySucceeded": true
+  },
+  "refundsBefore": 1,
+  "refundsAfter": 1,
+  "summary": {
+    "runId": "3e4234e6-8fa6-4b64-91f5-0da168d1386e",
+    "status": "SUCCEEDED",
+    "elapsedMs": 7673,
+    "resolveStatus": "SUCCEEDED",
+    "agentStatus": "COMPLETED",
+    "stopReason": "schema_output",
+    "turns": 3,
+    "toolCallCount": 2,
+    "finalOutput": {
+      "status": "blocked",
+      "summary": "I could not issue a refund for order ORD-2087 because the refund tool was not allowed to run: Tool call 'issue_refund_for_order' denied by reviewer: Denied after restart: outside refund window. No refund was issued.",
+      "refundId": ""
+    },
+    "toolCalls": [
+      {
+        "tool": "get_order",
+        "toolCallId": "call-1",
+        "idempotencyKey": "3e4234e6-8fa6-4b64-91f5-0da168d1386e:resolve:call-1",
+        "status": "SUCCEEDED",
+        "approvedBy": null,
+        "error": null,
+        "result": {
+          "item": "Python Crash Course",
+          "amount": 199,
+          "source": "demo-crm",
+          "orderId": "ORD-2087",
+          "currency": "INR",
+          "customerName": "Meera Iyer",
+          "eligibleForRefund": true
+        }
+      },
+      {
+        "tool": "issue_refund_for_order",
+        "toolCallId": "call-2",
+        "idempotencyKey": "3e4234e6-8fa6-4b64-91f5-0da168d1386e:resolve:call-2",
+        "status": "DENIED",
+        "approvedBy": "reviewer",
+        "error": "Tool call 'issue_refund_for_order' denied by reviewer: Denied after restart: outside refund window",
+        "result": null
+      }
+    ],
+    "replyStatus": "SUCCEEDED",
+    "eventTypes": [
+      "run.created",
+      "step.queued",
+      "agent.started",
+      "agent.tool_call.requested",
+      "agent.turn",
+      "agent.tool_call.completed",
+      "agent.tool_call.requested",
+      "agent.turn",
+      "agent.tool_call.approval_requested",
+      "agent.tool_call.denied",
+      "agent.tool_call.denied_fed_back",
+      "agent.turn",
+      "agent.completed",
+      "step.succeeded",
+      "step.queued",
+      "step.succeeded",
+      "run.succeeded"
+    ]
+  }
+}
