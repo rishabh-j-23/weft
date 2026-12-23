@@ -61,10 +61,10 @@ weft-expense-approval           separate repository consuming the published star
 
 | Module | Depends on | Contains |
 |---|---|---|
-| `weft-core` | `spring-boot-starter-jdbc`, Jackson, Micrometer core, `jakarta.validation-api` (no web, no AOP, no security) | engine, stores, workflow model/DSL, `Principal`, approval-policy enforcement, decision store, tool SPI, `V1`-`V4` Flyway migrations |
+| `weft-core` | `spring-boot-starter-jdbc`, Jackson, Micrometer core, `jakarta.validation-api` (no web, no AOP, no security) | engine, stores, workflow model/DSL, `Principal`, approval-policy enforcement, decision store, tool SPI, `V1`-`V5` Flyway migrations |
 | | `weft-spring-boot-starter` | `weft-core`, `spring-boot-starter-web`, `spring-boot-starter-aop`, `spring-boot-starter-validation`, Flyway + PostgreSQL driver | three auto-configurations, `@AgentTool`, `AgentToolScanner`, `AgentToolAspect`, `WorkflowRegistrar`, web controllers/handler/filter/interceptor, `PrincipalResolver`, `WeftWebConfig`; `META-INF/resources/weft/` static operations dashboard |
 | `weft-spring-security-starter` | `WeftSecurityAutoConfiguration` (filter chain, JSON 401/403, endpoint roles; Ajax 401 omits Basic challenge), `SecurityContextPrincipalResolver`, `WeftJwtAuthenticationConverter`, `WeftSecurityProperties` |
-| `weft-demo` | both starters, `spring-boot-starter-actuator`, `micrometer-registry-prometheus` | `WeftDemoApplication`, `DemoSecurityConfiguration` (demo users), `WorkflowConfiguration` (Java DSL), `CrmTools`/`RefundTools` (`@AgentTool` + `RestClient`), demo CRM/refund endpoints + ledger, sign-in demo dashboard, integration tests |
+| `weft-demo` | both starters, `spring-boot-starter-actuator`, `micrometer-registry-prometheus` | `WeftDemoApplication`, `DemoSecurityConfiguration` (demo users), `WorkflowConfiguration` (Java DSL: `incident-response`, `refund-triage`, `support-agent`, `crash-probe`), `CrmTools`/`RefundTools`/`AgentTools`/`IncidentTools` (`@AgentTool` + `RestClient`), demo CRM/refund/incident stand-ins + ledgers, sign-in demo dashboard, integration tests |
 | `weft-expense-approval` (separate repo) | published `weft-spring-boot-starter` + `weft-spring-security-starter` 1.2.0 | expense-claim workflow, manager + finance approval levels, roles + SoD + budget ledger, its own tests (also serves `/weft/`) |
 
 Dependency direction is inward: demo/consumer → starters → core. `weft-core` knows nothing about HTTP
@@ -119,7 +119,7 @@ the request id.
 | `workflow` | `WorkflowDefinition`, `StepDefinition`, `LlmConfig`, `HttpConfig`, `ApprovalConfig` (description, timeout, approverRoles, requiredApprovals, separationOfDuties), `ToolConfig`, `AgentConfig` (profile, model, system/prompt, tool allowlist, budgets, loop detection, output schema, per-tool approvals), `AgentProfile`/`AgentProfileStore`/`AgentProfileService`, `RetryPolicy`, `WorkflowValidator`, `WorkflowStore`, `WorkflowService` (merges profiles and snapshots the resolved agent config) |
 | `workflow.dsl` | `Workflow` (`Builder`), `StepBuilder` - the typed Java DSL (incl. `.agent(...)`) |
 | `tool` | `StepContext`, `StepHandler`, `ToolRegistry`, `ToolDefinition`, `ToolExecutor`, `ToolException`, `AgentTool` (starter annotation), `ToolParam`, `ToolSchemaGenerator`, `JsonSchemaValidator` |
-| resources | `db/migration/V1__init.sql` (engine schema), `V2__approval_authorization.sql` (`runs.created_by`, `approval_decisions`), `V3__agent_steps.sql` (`agent_state`, `agent_tool_calls`, `agent_tool_decisions`), `V4__agent_profiles.sql` (`agent_profiles`) |
+| resources | `db/migration/V1__init.sql` (engine schema), `V2__approval_authorization.sql` (`runs.created_by`, `approval_decisions`), `V3__agent_steps.sql` (`agent_state`, `agent_tool_calls`, `agent_tool_decisions`), `V4__agent_profiles.sql` (`agent_profiles`), `V5__demo_incidents.sql` (demo `demo_remediations` ledger) |
 
 **`weft-spring-boot-starter`** (`dev.weft.*`)
 
@@ -146,11 +146,12 @@ the request id.
 |---|---|
 | `WeftDemoApplication` | `@SpringBootApplication` (scans only `dev.weft.demo`; everything weft comes from the starters) |
 | `DemoSecurityConfiguration` | Demo-only in-memory `UserDetailsService` (`requester`, `reviewer`, `finance`, `admin`) with BCrypt cost 4 for local HTTP Basic |
-| `WorkflowConfiguration` | `@Bean Workflow refundTriage()` (two-approver REVIEWER/FINANCE policy, SoD), `@Bean Workflow supportAgent()` (durable agent with typed tools, per-tool approval and output schema) and `@Bean Workflow crashProbe()` |
+| `WorkflowConfiguration` | `@Bean Workflow incidentResponse()` (flagship durable incident commander: six typed tools, on-call approval before `rollback_deployment`, schema-validated postmortem + stakeholder update), `@Bean Workflow refundTriage()` (two-approver REVIEWER/FINANCE policy, SoD), `@Bean Workflow supportAgent()` (durable refund agent), `@Bean Workflow crashProbe()` |
 | `tools.CrmTools`, `tools.RefundTools` | `@Component` beans with context-only `@AgentTool` methods; call the demo CRM/refunds over `RestClient` |
 | `tools.AgentTools` (+ `OrderLookupArgs`, `IssueRefundArgs`) | typed `@AgentTool` tools for the `support-agent` workflow (`get_order`, `issue_refund_for_order`) using `@ToolParam` schema metadata |
 | `tools.*` records/helpers | `RefundInput`, `TriageResult`, `CrmOrder`, `RefundResult`, `RefundRequest`; `ToolNames` constants shared by DSL and annotations; `ToolHttp` error mapping; `DemoClientConfiguration` builds the `RestClient` |
 | `DemoController`, `DemoData`, `DemoOrder`, `DemoRefundStore` | Stand-in CRM (transient faults, `delayMs`) and refunds ledger; `DemoRefundStore implements StatsExtension` to add `refundsInLedger` to `/api/stats` |
+| `IncidentController`, `DemoIncidentData`, `DemoIncidentStore`, `tools.IncidentTools` | Incident-response stand-ins: three demo incidents with logs/deploys/runbooks/health plus `POST /api/demo/incidents/{id}/remediations` backed by the idempotent `demo_remediations` ledger (`remediationsInLedger` stat). `IncidentTools` exposes typed tools `get_incident`, `query_logs`, `get_recent_deploys`, `search_runbooks`, `rollback_deployment`, `check_service_health` |
 | resources | `application.yml` (env-var mapping), `logback-spring.xml` (MDC pattern), `static/` dashboard |
 | tests | `EngineIT`, `ApprovalAuthorizationIT`, `AgentEngineIT`, `AgentIT`, `AgentEvalIT`, `AgentVsWorkflowEvalIT`, `EndToEndIT`, `SecurityIT`, `JwtSecurityIT`, `ManualRetryIT`, `MultiInstanceIT`, `ApiKeySecurityIT`, `support/*` |
 
@@ -843,8 +844,8 @@ sandbox property.
 
 ## Testing strategy
 
-**163 tests** (`mvn test`, all passing) run across the four modules - 74 core, 24 boot starter, 10 security
-starter, 55 demo integration - plus 4 integration tests in the separate `weft-expense-approval` consumer. Core
+**168 tests** (`mvn test`, all passing) run across the four modules - 77 core, 24 boot starter, 10 security
+starter, 57 demo integration - plus 4 integration tests in the separate `weft-expense-approval` consumer. Core
 and starter tests are fast unit/context tests with no Docker; `weft-demo` integration tests use a real PostgreSQL
 16 container via Testcontainers (`TestEnvironment` starts one `postgres:16-alpine` container and picks a free
 port; the same image as `docker-compose.yml`). `JwtSecurityIT` additionally serves an embedded JWKS endpoint and
@@ -858,12 +859,12 @@ uploads those reports and the agent evaluation JSON artifacts.
 | core | `WorkflowDslTest` | 5 | DSL builds all step types (incl. `agent`) with conditions/retries, validates and round-trips through strict JSON, step needs one action, mixed action types rejected, duplicate keys caught by validator, convenience overloads, `.approvers/.requiredApprovals/.separationOfDuties` serialization and legacy defaults |
 | core | `AgentWorkflowTest` | 9 | `AgentConfig` DSL build + strict JSON round-trip, agent layout/layout-conflict rules, prompt/template validation, unknown-tool and limit/budget validation, output-schema and per-tool approval-policy validation, profile merge semantics + name validation, legacy step messages unchanged |
 | core | `ToolSchemaTest` | 5 | JSON Schema generation from records (required/optional, enum, array, numeric/string bounds), validator violations, typed `ToolDefinition` registry and context-only compatibility view |
-| core | `MockAgentModelTest` | 2 | deterministic lookup -> refund -> structured JSON answer policy, ineligible lookup and denied-refund feedback paths |
+| core | `MockAgentModelTest` | 4 | deterministic lookup -> refund -> structured JSON answer policy, ineligible lookup and denied-refund feedback; incident commander diagnostics -> approved rollback -> health check -> postmortem; denied rollback -> blocked mitigation |
 | core | `OpenAiCompatibleToolCallingModelTest` | 3 | native `tools`/`tool_calls` encoding, assistant tool-call + `tool` message replay, final answer parsing + usage fallback, retryable/permanent `LlmException`, missing-key failure (local `HttpServer` stub) |
 | core | `ExpressionsTest` | 7 | approval condition, scalar/nested/structured rendering, missing property fails, non-boolean condition fails, SpEL sandbox blocks type references and method calls, validation at registration |
 | core | `RetryPolicyTest` | 5 | exponential growth, cap, jitter after cap, defaults, zero delay |
 | core | `LlmExecutorTest` | 5 | code-fence stripping, JSON expectation, retryability propagation, non-retryable template errors |
-| core | `MockLlmProviderTest` | 5 | mock triage low/high risk, reply content, generic prompt, pricing |
+| core | `MockLlmProviderTest` | 6 | mock triage low/high risk, reply content, incident status update from postmortem facts, generic prompt, pricing |
 | core | `WeftPropertiesTest` | 2 | compact-constructor defaults and normalisation of blank/invalid values |
 | core | `PrincipalTest` | 3 | subject required/bounded, role normalisation (`ROLE_` stripped, case, trim, blank rejected), role matching |
 | starter | `AgentToolAopTest` | 3 | `@AgentTool` discovered and invoked through the Spring proxy, aspect records counter + timer by tool/outcome, failures counted as errors with retryability kept, `weft.aop.enabled=false` runs tools without metrics |
@@ -881,6 +882,7 @@ uploads those reports and the agent evaluation JSON artifacts.
 | demo | `JwtSecurityIT` | 2 | OAuth2 resource-server mode with embedded JWKS + real RS256 tokens: 401 JSON envelope/no Basic challenge, malformed token, `roles`/`groups`/`scope` claims to endpoint roles, `403 FORBIDDEN` for wrong role, Prometheus ADMIN-only, two-approver flow using JWT subjects for `ROLE_REQUIRED`/quorum, `SELF_APPROVAL_FORBIDDEN` when a RUNNER+REVIEWER submits their own run |
 | demo | `ManualRetryIT` | 3 | admin-only retry (401 anonymous, 403 requester/finance, 404 unknown run), failed HTTP step retried with `attempt` kept and `maxAttempts` raised until it succeeds and continues, `409 RUN_NOT_FAILED`/`NO_FAILED_STEP`, rejected approval retried into a fresh decision round (prior events kept), `step.retry_requested` payload and `weft_steps_manual_retries_total` |
 | demo | `AgentProfileIT` | 1 | HTTP config surfaces: `GET /api/tools` schema catalog, `GET /api/config` ADMIN-only/masked, profile CRUD/validation/versioning, workflow `agent.profile` resolution + snapshot, `UNKNOWN_AGENT_PROFILE`, profile-backed run end to end, profile edits not mutating registered workflows |
+| demo | `IncidentAgentIT` | 2 | flagship `incident-response`: diagnostics park at `rollback_deployment` (REVIEWER/ADMIN, 1 approval, SoD; requester `403`), approval -> one remediation row with persisted key + replay returns same id + health check + postmortem + status update; denial fed back -> `SUCCEEDED` with blocked mitigation, no health check, zero remediation rows |
 | demo | `AgentEngineIT` | 13 | deterministic durable agent loop with scripted model + worker disabled: lease-expiry takeover reuses idempotency key (2 invocations, 1 ledger side effect), park/resume, approval expiry feedback, `maxTurns` + manual retry reset, loop detection, `maxToolCalls`, token/cost budgets, invalid/unknown/tool-error feedback, schema correction, fatal invalid output |
 | demo | `AgentIT` | 2 | full HTTP `support-agent`: two-person tool-call approval (role gate, `toolCallId` mismatch `409`, partial quorum, replay/conflict, policy fields on the step) -> one refund -> schema output + reply + stats; denial fed back -> run `SUCCEEDED` with `status: blocked`, zero refunds |
 | demo | `AgentEvalIT` | 1 (30 scenarios) | 30 end-to-end scenarios: 12 issued, 6 denied, 4 over-amount 422s, 3 zero-amount schema failures, 5 unknown-order lookup failures; asserts outcomes, output schema, tool-call states, reply, ledger = 12 |

@@ -5,7 +5,7 @@
 **A durable execution framework for AI agents - crash-safe workflows in Java 21 + Spring Boot + PostgreSQL.**
 
 > **Proof at a glance:** durable `agent` step with a persisted tool-calling loop, per-tool-call human approvals and
-> guardrails · **163 tests, 0 failures** (unit + auto-config + Testcontainers crash matrix + two-instance takeover)
+> guardrails · **168 tests, 0 failures** (unit + auto-config + Testcontainers crash matrix + two-instance takeover)
 > · **30/30** agent scenarios correct vs **29/30** for the fixed workflow · live kill/restart while parked at a
 > tool-call approval resumes and issues exactly one refund · [benchmarks](docs/BENCHMARKS.md) ·
 > [2-minute demo script](docs/DEMO.md) · [deploy guide](docs/DEPLOY.md)
@@ -27,7 +27,7 @@ optional Spring Security starter wires HTTP Basic or OAuth2/JWT into the API. Th
 | **`weft-core`** | Engine, stores, workflow model + Java DSL, approval authorization, tool SPI (typed tools + JSON Schema), durable agent loop + tool-calling model SPI, sandboxed SpEL expressions, Flyway migrations. No web layer. |
 | **`weft-spring-boot-starter`** | Spring Boot auto-configuration (every bean overridable), optional JSON HTTP API, `@AgentTool` discovery (context-only and typed agent tools), a Spring AOP aspect that times/instruments tool calls, and the bundled customizable **`/weft/` operations dashboard** with an agent timeline. |
 | **`weft-spring-security-starter`** | Optional Spring Security auto-configuration: stateless filter chain, HTTP Basic or OAuth2 resource server (JWT), JSON 401/403, endpoint role gates, and the `PrincipalResolver` that feeds authenticated identities into approval policies. |
-| **`weft-demo`** | Sample app built on both starters: `refund-triage`, `support-agent` (durable tool-calling agent) and `crash-probe` as Java workflow beans, tools using `RestClient`, sign-in dashboard, demo accounts, stand-in CRM/refunds endpoints, actuator, integration tests. |
+| **`weft-demo`** | Sample app built on both starters: `incident-response` (flagship durable SRE agent), `refund-triage`, `support-agent` (durable tool-calling agent) and `crash-probe` as Java workflow beans, tools using `RestClient`, sign-in dashboard, demo accounts, stand-in CRM/refund/incident endpoints, actuator, integration tests. |
 
 The demo is the runnable showcase of the framework — not the framework itself. A separate consumer application,
 [`weft-expense-approval`](https://github.com/rishabh-j-23/weft-expense-approval) (a sibling repository, not part of
@@ -392,7 +392,7 @@ flowchart LR
 
 | Capability | How |
 |---|---|
-| **Durable queue & state** | Flyway migrations in `weft-core` (`V1` engine schema, `V2` approval authorization, `V3` durable agent state, `V4` reusable agent profiles); `runs`, `step_runs`, `step_attempts`, `run_events`, `approval_decisions`, `agent_state`, `agent_tool_calls`, `agent_tool_decisions`, `agent_profiles`, `workflows`, plus demo `demo_refunds`. Claiming uses `FOR UPDATE SKIP LOCKED` against partial indexes. |
+| **Durable queue & state** | Flyway migrations in `weft-core` (`V1` engine schema, `V2` approval authorization, `V3` durable agent state, `V4` reusable agent profiles, `V5` demo incident ledger); `runs`, `step_runs`, `step_attempts`, `run_events`, `approval_decisions`, `agent_state`, `agent_tool_calls`, `agent_tool_decisions`, `agent_profiles`, `workflows`, plus demo `demo_refunds` and `demo_remediations`. Claiming uses `FOR UPDATE SKIP LOCKED` against partial indexes. |
 | **Durable agent loop (`agent` step)** | Persisted, resumable tool-calling loop: transcript + usage in `agent_state`, each model-requested call in `agent_tool_calls` with idempotency key `<runId>:<stepKey>:<toolCallId>` before execution. Typed argument JSON Schema from `@ToolParam`; output schema validation; `maxTurns` / `maxToolCalls` / token / cost / loop-detection guardrails; tool errors, invalid arguments and human denials fed back to the model. Lease replay re-executes a `RUNNING` call with the same key (verified: 1 side effect for 2 invocations). |
 | **Dynamic tool-call approvals** | `toolApproval` policies reuse `ApprovalConfig` (roles, distinct-approver quorum, separation of duties, timeout) per tool or `"*"`; agents park in `WAITING_APPROVAL` mid-loop, decisions requeue the step, denials/timeouts become tool messages instead of failing the run. |
 | **At-least-once steps, crash recovery** | Leases with heartbeat. An expired lease is re-queued by a reaper; **attempt number + lease owner** fence out stale workers that wake up late. Verified with a two-instance integration test and a container killed mid-step. |
@@ -412,10 +412,30 @@ flowchart LR
 | **Audit trail** | Ordered `events[]`, per-attempt history, and per-step `approvalDecisions[]` (subject, roles at decision time, decision, comment, timestamp) through the API and dashboard. |
 | **Eval, comparison & live crash evidence** | 30-scenario end-to-end `support-agent` evaluation (`AgentEvalIT`), same 30 scenarios through the fixed `refund-triage` workflow for comparison (`AgentVsWorkflowEvalIT`), protocol-level OpenAI adapter tests, and live kill/restart experiments D/E while the agent is parked mid-loop (`loadtest/agent-chaos.mjs`). Raw results in `loadtest/results/{agent-eval,agent-vs-workflow,agent-chaos-*}.json`. |
 | **CI, releases & consumer proof** | GitHub Actions: `mvn verify` (unit + auto-config + Testcontainers integration + two-instance tests, JaCoCo coverage and agent-eval artifacts uploaded) and Docker image build; tag-triggered publishing to GitHub Packages; a separate expense-approval app consumes the starter artifacts. |
-| **Demo systems included** | A simulated CRM (optional transient 503s, optional latency) and an idempotent refunds service, so the demo runs offline. |
+| **Demo systems included** | Simulated CRM (optional transient 503s, optional latency), an idempotent refunds service, and incident-response stand-ins (incidents, logs, recent deploys, runbooks, health checks and an idempotent remediation ledger), so the demo runs offline. |
 | **No-dependency load & chaos tooling** | `loadtest/loadtest.mjs` and `loadtest/chaos.mjs` (Node 18+; Basic-auth aware), raw results committed under `loadtest/results/`. |
 
-The bundled demo workflow, `refund-triage` (declared in `weft-demo`'s `WorkflowConfiguration`):
+**Flagship showcase: `incident-response` (durable SRE incident commander).** One `agent` step investigates a
+production incident with six typed tools, pauses for on-call approval before the only mutating action, verifies
+recovery and emits a schema-validated postmortem; a second step drafts the stakeholder update:
+
+```
+get_incident -> query_logs -> get_recent_deploys -> search_runbooks
+  -> rollback_deployment  [approval: REVIEWER or ADMIN, separation of duties; denial/timeout fed back to the model]
+  -> check_service_health -> strict JSON postmortem {incidentId, service, severity, rootCause, mitigation{...}, summary}
+status_update (LLM -> 3-bullet stakeholder update built only from the postmortem facts)
+```
+
+Submit it from the `/weft/` dashboard or API with an incident id: `INC-2041` (checkout 5xx spike after release
+4.8.2), `INC-2042` (catalog OOM after 7.1.0) or `INC-2043` (notification queue backlog). The agent correlates the
+log error signature with the suspect deploy, reads the runbook, asks for approval to roll back to the previous
+healthy version, executes the rollback once (idempotency ledger `demo_remediations`, key `<runId>:<stepKey>:<toolCallId>`),
+verifies `healthy`, and returns the structured postmortem. Reject the rollback as `reviewer` and the denial is fed
+back to the model, which completes the run with `mitigation.status: "blocked"`, empty `remediationId` and no
+remediation row. `IncidentAgentIT` covers both paths end-to-end (parked at 5 turns / 6 tool calls completed;
+`replayed: true` on a repeated remediation key).
+
+The refund demo, `refund-triage` (declared in `weft-demo`'s `WorkflowConfiguration`):
 
 ```
 triage (LLM -> JSON risk/decision)
@@ -496,13 +516,13 @@ SQL-simulated crash window, not a live kill between the remote call and commit. 
 
 ## Tests
 
-**163 tests in the weft reactor, 0 failures** (`./mvnw test`), plus **4 integration tests** in the separate
+**168 tests in the weft reactor, 0 failures** (`./mvnw test`), plus **4 integration tests** in the separate
 consumer app. Weft integration tests start a real PostgreSQL 16 container with Testcontainers (same
 `postgres:16-alpine` image as Compose); `MultiInstanceIT` starts **two complete application contexts** against one
 database, and `JwtSecurityIT` runs an embedded JWKS endpoint and real RS256 tokens through the OAuth2 resource
 server filter chain.
 
-- **`weft-core` (74 unit tests):**
+- **`weft-core` (77 unit tests):**
   - `WorkflowValidatorTest` (15): strict JSON schema, unknown fields, duplicate keys, step-type configs, retry
     bounds, template/condition validation, tool steps must reference a registered handler, approval-policy fields
     (role names, duplicates, limits, legacy defaults).
@@ -512,8 +532,9 @@ server filter chain.
   - `ToolSchemaTest` (5): JSON Schema generation from records (required/optional, enums, arrays, numeric/string
     bounds), validator violations (`anyOf`/`additionalProperties`/patterns), typed `ToolDefinition` registry and
     context-only compatibility view.
-  - `MockAgentModelTest` (2): deterministic lookup -> refund -> structured JSON answer policy, ineligible lookup and
-    denied-refund feedback paths.
+  - `MockAgentModelTest` (4): deterministic lookup -> refund -> structured JSON answer policy, ineligible lookup and
+    denied-refund feedback paths; incident-commander policy through approved rollback + health check; denied
+    rollback producing a blocked postmortem.
   - `OpenAiCompatibleToolCallingModelTest` (3): OpenAI-compatible adapter against a local HTTP stub - native
     `tools`/`tool_calls` encoding, assistant tool-call and `tool` message replay, final answer parsing with usage
     fallback, retryable 5xx vs permanent 4xx `LlmException`, missing-key failure.
@@ -522,9 +543,9 @@ server filter chain.
     registry duplicate/blank-name rejection.
   - `WorkflowDslTest` (5): DSL produces the same validated, round-trippable definition as JSON; approval policy
     configuration and legacy defaults; one action per step; duplicate keys rejected by the validator.
-  - `ExpressionsTest` (7), `RetryPolicyTest` (5), `LlmExecutorTest` (5), `MockLlmProviderTest` (5),
+  - `ExpressionsTest` (7), `RetryPolicyTest` (5), `LlmExecutorTest` (5), `MockLlmProviderTest` (6),
     `WeftPropertiesTest` (2), `PrincipalTest` (3): SpEL sandbox, backoff math, JSON-code-fence handling, mock
-    triage/reply/pricing, property defaults, role normalisation and subject validation.
+    triage/reply/incident-update/pricing, property defaults, role normalisation and subject validation.
 - **`weft-spring-boot-starter` (24 tests):**
   - `AgentToolAopTest` (3): `@AgentTool` calls go through the Spring proxy, `AgentToolAspect` records
     `weft.tool.invocations` / `weft.tool.duration` by tool + outcome, failures keep retryability, disabling AOP
@@ -544,7 +565,13 @@ server filter chain.
   - `WeftJwtAuthenticationConverterTest` (3): `roles`/`groups`/`scope`/`scp` claims become `ROLE_*` authorities;
     space-separated and array claims; preferred-username fallback.
   - `SecurityContextPrincipalResolverTest` (2): authenticated principal mapping, anonymous/missing → null.
-- **`weft-demo` (55 integration tests with real PostgreSQL):**
+- **`weft-demo` (57 integration tests with real PostgreSQL):**
+  - `IncidentAgentIT` (2): flagship `incident-response` flow over real HTTP - diagnostics park at
+    `rollback_deployment` (policy REVIEWER/ADMIN, 1 approval, SoD; requester refused `403`), reviewer approves,
+    rollback runs once with its persisted idempotency key (ledger 1, replay returns same `remediationId`),
+    `check_service_health` verifies recovery, final JSON postmortem + stakeholder update; denial path feeds the
+    rejection back and completes `SUCCEEDED` with `mitigation.status: blocked`, no `check_service_health` call and
+    zero remediation rows.
   - `AgentProfileIT` (1): dashboard configuration APIs over HTTP - `GET /api/tools` catalog with JSON Schema,
     `GET /api/config` ADMIN-only/masked values, agent profile CRUD (403 for non-admin, validation errors, version
     bump on update), workflow registration with `agent.profile` resolving and snapshotting the merged config
@@ -610,7 +637,32 @@ server filter chain.
 
 ## Try it
 
-Submit a run as the requester:
+**Flagship: launch the incident-response agent.** Submit as the requester, then approve the rollback as `reviewer`
+(or `admin`):
+
+```bash
+curl -s -u requester:requester -X POST http://localhost:8088/api/runs \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: incident-2041' \
+  -d '{
+    "workflow": "incident-response",
+    "input": {
+      "incidentId": "INC-2041", "reporter": "on-call-bot",
+      "title": "Checkout 5xx spike after release 4.8.2",
+      "symptom": "p99 latency 2.4s and 18% HTTP 500s on POST /payments"
+    }
+  }'
+# poll GET /api/runs/$RUN_ID until WAITING_APPROVAL, then (step key = investigate):
+curl -s -u reviewer:reviewer -X POST "http://localhost:8088/api/runs/$RUN_ID/steps/$STEP_ID/decision" \
+  -H 'Content-Type: application/json' -d '{"decision":"approve","comment":"Rollback approved"}'
+```
+
+The `investigate` step shows five turns of diagnostics (`get_incident`, `query_logs`, `get_recent_deploys`,
+`search_runbooks`) then parks on `rollback_deployment`; after approval it rolls `checkout-api` back to `4.8.1`
+through the idempotent remediation ledger, calls `check_service_health`, emits the schema-validated postmortem and
+drafts the stakeholder update. Reject instead to see the denial fed back and a `blocked` mitigation. In the
+dashboard: **Ops console** → `incident-response` → submit with the JSON above.
+
+**Refund workflow.** Submit a run as the requester:
 
 ```bash
 curl -s -u requester:requester -X POST http://localhost:8088/api/runs \
@@ -804,7 +856,7 @@ This is a focused framework + demo, not a platform. Things it deliberately does 
 ```
 pom.xml                         Maven parent (packaging pom), modules below
 .github/workflows/              ci.yml (verify + Testcontainers tests + Docker build), publish.yml (GitHub Packages)
-weft-core/                      engine + workflow model/DSL + approval authorization + tool SPI + agent loop + Flyway V1-V4
+weft-core/                      engine + workflow model/DSL + approval authorization + tool SPI + agent loop + Flyway V1-V5
   src/main/java/dev/weft/
     agent/                      AgentLoopExecutor (durable tool-calling loop), AgentPersistenceService (fenced
                                 transcript/tool writes), AgentStateStore, AgentToolCallStore, AgentToolDecisionStore,
@@ -824,7 +876,8 @@ weft-core/                      engine + workflow model/DSL + approval authoriza
     workflow/dsl/               Workflow, StepBuilder - the Java DSL
     tool/                       StepContext, StepHandler, ToolRegistry, ToolExecutor, ToolException, ToolDefinition,
                                 ToolParam, ToolSchemaGenerator, JsonSchemaValidator
-  src/main/resources/db/migration/V1__init.sql, V2__approval_authorization.sql, V3__agent_steps.sql, V4__agent_profiles.sql
+  src/main/resources/db/migration/V1__init.sql, V2__approval_authorization.sql, V3__agent_steps.sql,
+                                V4__agent_profiles.sql, V5__demo_incidents.sql
 weft-spring-boot-starter/       auto-configuration + optional HTTP API + @AgentTool AOP + ops dashboard (library jar)
   src/main/java/dev/weft/
     autoconfigure/              WeftAutoConfiguration, WeftWebAutoConfiguration, WeftAopAutoConfiguration,
@@ -845,14 +898,19 @@ weft-spring-security-starter/   optional Spring Security integration (library ja
 weft-demo/                      sample Spring Boot app built on both starters (executable jar)
   src/main/java/dev/weft/demo/
     WeftDemoApplication, DemoSecurityConfiguration (demo users)
-    WorkflowConfiguration       refund-triage (2-approver policy), support-agent (durable agent) and crash-probe DSL beans
+    WorkflowConfiguration       incident-response (flagship SRE agent), refund-triage (2-approver policy),
+                                support-agent (durable agent) and crash-probe DSL beans
     tools/                      CrmTools, RefundTools (context-only @AgentTool + RestClient), AgentTools (typed tools
-                                get_order / issue_refund_for_order), typed records, ToolNames
+                                get_order / issue_refund_for_order), IncidentTools (typed tools get_incident, query_logs,
+                                get_recent_deploys, search_runbooks, rollback_deployment, check_service_health),
+                                typed records, ToolNames
     DemoController, DemoData, DemoOrder, DemoRefundStore (contributes refundsInLedger to /api/stats)
+    IncidentController, DemoIncidentData, DemoIncidentStore (incidents/logs/deploys/runbooks/health + idempotent
+                                demo_remediations ledger; contributes remediationsInLedger to /api/stats)
   src/main/resources/           application.yml, logback-spring.xml, static/ demo dashboard (sign-in, vote progress, Ops console link)
   src/test/java/dev/weft/       EngineIT, ApprovalAuthorizationIT, AgentProfileIT, AgentEngineIT, AgentIT,
-                                AgentEvalIT, AgentVsWorkflowEvalIT, EndToEndIT, SecurityIT, JwtSecurityIT,
-                                ManualRetryIT, MultiInstanceIT, ApiKeySecurityIT + Testcontainers support
+                                IncidentAgentIT, AgentEvalIT, AgentVsWorkflowEvalIT, EndToEndIT, SecurityIT,
+                                JwtSecurityIT, ManualRetryIT, MultiInstanceIT, ApiKeySecurityIT + support
 loadtest/                       loadtest.mjs, chaos.mjs, agent-chaos.mjs, agent-eval-real.mjs (Basic-auth aware), results/*.json (raw evidence)
 ops/                            prometheus.yml (HTTP Basic for the admin scrape), Grafana provisioning + 30-panel dashboard
 docs/                           ARCHITECTURE.md, INTERNALS.md, API.md, BENCHMARKS.md, DEPLOY.md, DEMO.md, blog/durable-agent-loop.md, screenshots/

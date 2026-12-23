@@ -491,7 +491,7 @@ matches expectation + outcome label matches) and `taskCorrectByRefundLedger` as 
 
 Result at the time of writing: `AgentEngineIT` **13/13**, `AgentIT` **2/2**, `AgentEvalIT` **30/30 scenarios**,
 `AgentVsWorkflowEvalIT` **60/60 runs asserted** (30 agent + 30 fixed), `MultiInstanceIT` **3/3** (including
-cross-instance agent approval and running-tool-call takeover), `AgentProfileIT` **1/1**, full reactor **163 tests, 0 failures**
+cross-instance agent approval and running-tool-call takeover), `AgentProfileIT` **1/1**, `IncidentAgentIT` **2/2**, full reactor **168 tests, 0 failures**
 (`./mvnw test`). What this does **not** show: throughput, latency or cost of the agent loop against a real LLM,
 behaviour under concurrent agents contending for the same approval, or token/latency distributions - the
 scripted model has fixed usage, and the mock model is deterministic and local. The `weft.agent.*` timers and

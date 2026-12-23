@@ -31,7 +31,7 @@ names are given without line numbers because those move.
 | Tool annotation / AOP | `AgentTool` (starter, `tool`), `AgentToolAspect` (starter, `aop`) | runtime method annotation; `@Around("@annotation(tool)")` metrics + logs, registry fallback |
 | Web | `RunController`, `WorkflowController`, `StatsController`, `StatsExtension`, `ApiExceptionHandler`, `RequestIdFilter`, `ApiKeyInterceptor`, `WeftWebConfig`, `PrincipalResolver` (starter, `web`) | REST endpoints, error envelope, correlation id, optional legacy API key, principal SPI, `/weft` redirects |
 | Dashboard | `META-INF/resources/weft/index.html`, `weft-dashboard.css`, `weft-dashboard.js` (starter resources) | generic customizable operations dashboard served at `/weft/`; calls only the public JSON API; no server code |
-| Demo | `WeftDemoApplication`, `DemoSecurityConfiguration`, `WorkflowConfiguration`, `DemoController`, `DemoData`, `DemoOrder`, `DemoRefundStore`, `tool`.* records and `CrmTools`/`RefundTools` (demo) | Java workflows, `@AgentTool` tools over `RestClient`, stand-in CRM/refunds, in-memory demo users, sign-in dashboard |
+| Demo | `WeftDemoApplication`, `DemoSecurityConfiguration`, `WorkflowConfiguration`, `DemoController`, `DemoData`, `DemoOrder`, `DemoRefundStore`, `IncidentController`, `DemoIncidentData`, `DemoIncidentStore`, `tool`.* records and `CrmTools`/`RefundTools`/`AgentTools`/`IncidentTools` (demo) | Java workflows (`incident-response`, `refund-triage`, `support-agent`, `crash-probe`), `@AgentTool` tools over `RestClient`, stand-in CRM/refunds/incident systems + idempotency ledgers, in-memory demo users, sign-in dashboard |
 
 Build layout: parent `pom.xml` (packaging `pom`) → `weft-core` → `weft-spring-boot-starter` →
 `weft-spring-security-starter` (optional); `weft-demo` depends on both starters. `weft-core` has
@@ -504,7 +504,7 @@ engine metrics (`weft_step_duration_seconds{type="tool"}`) but not `weft_tool_*`
 
 ## 6.1 Durable agent loop internals
 
-### Tables (V3__agent_steps.sql, V4__agent_profiles.sql)
+### Tables (V3__agent_steps.sql, V4__agent_profiles.sql, V5__demo_incidents.sql)
 
 - `agent_state(step_run_id PK -> step_runs ON DELETE CASCADE, status, model, turn_count, tool_call_count,
   prompt_tokens, completion_tokens, cost_micros, pending_tool_call_id, transcript JSONB, final_output JSONB,
@@ -1264,9 +1264,9 @@ starter's `StatsController` collects all such beans; no change to starter code i
 
 ### Add a migration
 
-Add `weft-core/src/main/resources/db/migration/V5__<name>.sql`. Never edit `V1__init.sql`,
-`V2__approval_authorization.sql`, `V3__agent_steps.sql` or `V4__agent_profiles.sql` after they have been applied
-anywhere - Flyway checksum validation fails on the next start. Demo integration tests share one Testcontainers database for the JVM, so any
+Add `weft-core/src/main/resources/db/migration/V6__<name>.sql`. Never edit `V1__init.sql`,
+`V2__approval_authorization.sql`, `V3__agent_steps.sql`, `V4__agent_profiles.sql` or
+`V5__demo_incidents.sql` after they have been applied anywhere - Flyway checksum validation fails on the next start. Demo integration tests share one Testcontainers database for the JVM, so any
 new tables that tests touch must be added to the `TRUNCATE` in `AbstractEngineIT`/`AbstractEndToEndIT` (or isolated
 with unique data; agent tables cascade from `step_runs`).
 Flyway runs automatically from the starter's Flyway dependencies; `spring.flyway.locations` defaults to

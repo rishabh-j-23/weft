@@ -857,8 +857,8 @@ claims the step.
 
 Cheap snapshot for the dashboard header (Prometheus remains the source of truth for time series). The core fields
 come from the engine tables; application-specific counters are contributed flat into the same object by
-`StatsExtension` beans (`key()` → `value()`), which is how `weft-demo` adds `refundsInLedger` without the starter
-depending on demo tables.
+`StatsExtension` beans (`key()` → `value()`), which is how `weft-demo` adds `refundsInLedger` and
+`remediationsInLedger` without the starter depending on demo tables.
 
 ```json
 {
@@ -943,6 +943,32 @@ with `"replayed": true` and does not insert again. The refund ID is the first 8 
 The demo's `RefundTools.issueRefund` (`@AgentTool(name = "issue_refund")`) reads `RefundInput` (typed) and the
 `triage` step's `TriageResult` (typed) from `StepContext`, and sends `Idempotency-Key: <runId>:issue_refund` via
 `ctx.idempotencyKey()`.
+
+#### Incident-response stand-ins (`incident-response` showcase)
+
+Offline stand-ins for the systems an SRE incident-response agent investigates. All are public, like the CRM/refund
+stand-ins, and are called by `IncidentTools` through `RestClient`. Demo incidents: `INC-2041` (`checkout-api`,
+suspect deploy `4.8.2` -> previous `4.8.1`), `INC-2042` (`catalog-api`, `7.1.0` -> `7.0.9`), `INC-2043`
+(`notifications`, `2.3.4` -> `2.3.3`).
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/demo/incidents` | All demo incidents (`incidentId`, `service`, `title`, `severity`, `symptom`, `reportedBy`, `startedAt`, `errorSignature`, `logLines`) |
+| `GET /api/demo/incidents/{incidentId}` | One incident (`404 INCIDENT_NOT_FOUND` if unknown) |
+| `GET /api/demo/incidents/{incidentId}/logs` | `{incidentId, service, errorSignature, lines[]}` |
+| `GET /api/demo/services/{service}/deploys` | `{service, suspectVersion, deploys[]}` where each deploy has `version`, `deployedAt`, `change`, `author` |
+| `GET /api/demo/services/{service}/runbooks` | `{service, runbooks[]}` with `id`, `title`, `action`, `steps[]` |
+| `GET /api/demo/services/{service}/health` | `{service, status: "healthy", p99LatencyMs, errorRate, checkedAt}` |
+| `POST /api/demo/incidents/{incidentId}/remediations` | Executes/replays `rollback_deployment` (see below) |
+
+`POST /api/demo/incidents/{incidentId}/remediations` requires `Idempotency-Key` (the agent passes
+`context.idempotencyKey()` = `<runId>:<stepKey>:<toolCallId>`) and body
+`{action: "rollback_deployment", service, targetVersion, reason}`. The remediation is stored in
+`demo_remediations` keyed by the idempotency key: the first call returns `"replayed": false`, a replay with the same
+key returns the same `remediationId` (`REM-` + SHA-256 prefix) with `"replayed": true` and does not insert again.
+Errors: `400 IDEMPOTENCY_KEY_REQUIRED` / `INVALID_IDEMPOTENCY_KEY` / `INVALID_REMEDIATION`,
+`404 INCIDENT_NOT_FOUND`, `422 UNSUPPORTED_ACTION` / `REMEDIATION_SERVICE_MISMATCH` / `INVALID_TARGET_VERSION`.
+The demo `remediationsInLedger` stats field counts rows in this ledger.
 
 ### Actuator & UI (demo)
 
