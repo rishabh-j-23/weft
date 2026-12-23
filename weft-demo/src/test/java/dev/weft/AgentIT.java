@@ -123,6 +123,10 @@ class AgentIT extends AbstractEndToEndIT {
         assertThat(resolve.path("type").asText()).isEqualTo("agent");
         assertThat(resolve.path("status").asText()).isEqualTo("WAITING_APPROVAL");
         assertThat(resolve.path("approvalPrompt").asText()).contains("refund of INR 199").contains("ORD-2087");
+        assertThat(resolve.path("approvalsRequired").asInt()).isEqualTo(2);
+        assertThat(resolve.path("approverRoles").toString()).contains("REVIEWER").contains("FINANCE");
+        assertThat(resolve.path("separationOfDuties").asBoolean()).isTrue();
+        assertThat(resolve.path("approvalTimeoutSeconds").asInt()).isEqualTo(3600);
         String stepId = resolve.path("id").asText();
 
         JsonNode agent = resolve.path("agent");

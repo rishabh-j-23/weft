@@ -880,6 +880,8 @@
         else if (status === "RUNNING" || status === "RETRY_SCHEDULED" || status === "QUEUED") { cls += " is-active"; pulse = " pulse"; }
 
         const isApproval = step.type === "approval";
+        // Agent steps expose the pending tool-call policy through the same fields while parked.
+        const policyStep = isApproval || (step.type === "agent" && step.approvalsRequired != null);
         const decisions = step.approvalDecisions || [];
         const required = step.approvalsRequired || 1;
         const approvedVotes = decisions.filter((d) => d.decision === "approve").length;
@@ -897,7 +899,7 @@
                 ${duration ? `<span class="step-dur">${esc(duration)}</span>` : ""}
             </div>`;
 
-        if (isApproval) {
+        if (policyStep) {
             const policy = [];
             policy.push(`<span class="policy-chip">roles: ${roles.length ? esc(roles.join(", ")) : "any authenticated"}</span>`);
             policy.push(`<span class="policy-chip">quorum: ${esc(required)} distinct approver${required === 1 ? "" : "s"}</span>`);

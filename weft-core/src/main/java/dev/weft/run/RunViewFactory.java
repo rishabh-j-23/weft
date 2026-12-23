@@ -84,18 +84,37 @@ public class RunViewFactory {
                     ? new LlmUsageView(step.llmModel(), step.llmPromptTokens(), step.llmCompletionTokens(),
                     step.llmCostMicros())
                     : null;
+            AgentView agent = step.type() == StepType.AGENT ? agentView(step.id()) : null;
             Integer approvalsRequired = null;
             List<String> approverRoles = null;
             Boolean separationOfDuties = null;
             Integer approvalTimeoutSeconds = null;
+            ApprovalConfig approvalPolicy = null;
             if (definition != null && definition.type() == StepType.APPROVAL) {
-                ApprovalConfig policy = definition.approval();
-                approvalsRequired = policy == null ? 1 : policy.effectiveRequiredApprovals();
-                approverRoles = policy == null ? List.of() : policy.approverRolesOrEmpty();
-                separationOfDuties = policy != null && policy.separationOfDutiesEnabled();
-                approvalTimeoutSeconds = policy == null ? 3600 : policy.timeoutOrDefault();
+                approvalPolicy = definition.approval();
+            } else if (definition != null && definition.type() == StepType.AGENT && agent != null
+                    && agent.pendingToolCallId() != null && definition.agent() != null) {
+                // A parked agent step exposes the policy of its pending tool-call approval
+                // through the same fields the dashboard/API use for step-level approvals.
+                for (AgentToolCallView call : agent.toolCalls()) {
+                    if (agent.pendingToolCallId().equals(call.toolCallId())) {
+                        approvalPolicy = definition.agent().approvalFor(call.tool());
+                        break;
+                    }
+                }
             }
-            AgentView agent = step.type() == StepType.AGENT ? agentView(step.id()) : null;
+            if (approvalPolicy != null) {
+                approvalsRequired = approvalPolicy.effectiveRequiredApprovals();
+                approverRoles = approvalPolicy.approverRolesOrEmpty();
+                separationOfDuties = approvalPolicy.separationOfDutiesEnabled();
+                approvalTimeoutSeconds = approvalPolicy.timeoutOrDefault();
+            } else if (definition != null && definition.type() == StepType.APPROVAL) {
+                // Legacy approval step without a policy block: defaults.
+                approvalsRequired = 1;
+                approverRoles = List.of();
+                separationOfDuties = false;
+                approvalTimeoutSeconds = 3600;
+            }
             stepDetails.add(new StepDetail(
                     step.id(), step.stepKey(), name, step.stepIndex(), step.type(), step.status(),
                     step.attempt(), step.maxAttempts(), step.scheduledAt(), step.startedAt(), step.finishedAt(),
