@@ -382,3 +382,109 @@ Not measured / caveats:
 - **A real crash between a remote side effect and the DB commit.** Experiment C simulates that window with SQL.
 - **Trial variance.** Roughly ±20–25% between identical trials in this session (artifacts of the shared laptop,
   the demo's own queueing, and password-hash work); only two trials per baseline size are reported.
+
+## Durable agent evaluation (correctness, not throughput)
+
+The numbers above benchmark the declarative `refund-triage` workflow. The newly added durable `agent` step is
+evaluated with deterministic, scripted scenarios instead of a throughput load test: real LLM latency dominates
+in production and is not measured here. These are automated tests, run with the rest of the reactor:
+
+```bash
+./mvnw -pl weft-demo -am -Dtest=AgentEngineIT,AgentIT,AgentEvalIT -Dsurefire.failIfNoSpecifiedTests=false test
+```
+
+| Scenario | Invariant checked | Test |
+|---|---|---|
+| Worker dies after a tool call was marked `RUNNING` (side effect already applied remotely), lease expires, step reclaimed | The persisted `idempotency_key` is reused; the tool is invoked twice with the same key, the ledger contains **exactly one** side effect and the recovered result is the original one | `AgentEngineIT.runningToolCallReclaimedAfterLeaseExpiryReusesItsIdempotencyKeyAndDeduplicatesTheSideEffect` |
+| Agent parks for a tool-call approval and an external decision arrives | Transcript and assistant tool call are loaded from PostgreSQL; the resumed model turn sees them; the approved call executes and the step completes | `AgentEngineIT.parksForToolApprovalAndResumesAfterAnExternalApprovalDecision` |
+| Approval deadline passes without a decision | Call becomes `EXPIRED`; the step is requeued; the timeout is fed back as a tool error; the tool is never executed and the run can still succeed | `AgentEngineIT.expiredToolApprovalIsFedBackToTheModelAndTheStepCompletesWithoutTheTool` |
+| `maxTurns` exhausted, then admin manual retry | First pass fails with `agent.budget_exceeded`; retry clears agent rows; the new loop completes with attempt counter preserved | `AgentEngineIT.maxTurnsStopsTheAgentAndManualRetryStartsAFreshDurableLoop` |
+| Repeated identical tool call (default limit 2) | Third identical `(tool, arguments)` is not executed (`agent.loop_stopped`), state `FAILED` | `AgentEngineIT.loopDetectionStopsRepeatedIdenticalToolCalls` |
+| Turn requests more tools than `maxToolCalls` | Guardrail trips before any tool executes (`max_tool_calls_exceeded`) | `AgentEngineIT.maxToolCallsRejectsATurnThatRequestsTooManyToolsBeforeAnyIsExecuted` |
+| Token / cost budget exceeded | Step fails with the matching guardrail reason and accumulated usage | `AgentEngineIT.tokenBudgetStopsTheAgentAfterTheTurnThatExceedsIt`, `costBudgetStopsTheAgentWhenEstimatedCostExceedsTheLimit` |
+| Invalid tool arguments / unknown tool / tool exception | Tool is not executed (or exception is caught); error is returned as a `tool` message; model recovers and step succeeds | `invalidArgumentsAreFedBackAsAToolErrorWithoutInvokingTheTool`, `unknownOrNotAllowedToolCallsAreFedBackWithoutExecutingAnything`, `toolErrorIsFedBackWithoutFailingTheAgent` |
+| Invalid final JSON/output schema | Corrective feedback is persisted and the model is re-asked; valid answer completes with `schema_output`; no valid answer within `maxTurns` fails with `invalid_output` | `schemaInvalidFinalAnswerIsSentBackToTheModelUntilItValidates`, `invalidOutputOnTheLastAllowedTurnIsAFatalGuardrail` |
+| Full HTTP stack with the two-person REVIEWER/FINANCE tool-call approval | No refund before approval; requester `403`; wrong `toolCallId` `409`; first vote stays `WAITING_APPROVAL`; replay is a no-op; changed vote `409`; second distinct approver resumes; **exactly one** refund row; `agent` view, events and `/api/stats` reflect the loop | `AgentIT.parksForTwoPersonApprovalThenResumesAndIssuesExactlyOneRefund` |
+| Reviewer rejects the tool call | Call `DENIED`; denial is in the transcript as a `tool` message; run completes with `status: blocked`, empty `refundId`, zero refunds | `AgentIT.denialIsFedBackToTheModelAndTheRunStillCompletesWithoutARefund` |
+
+### 30-scenario end-to-end evaluation (`AgentEvalIT`)
+
+`AgentEvalIT` drives the real HTTP stack (Spring Security Basic auth, background workers, demo CRM/refunds over
+loopback HTTP, PostgreSQL 16) with the deterministic `support-agent` workflow and the offline `MockAgentModel`.
+Each scenario is a full run: submit as `requester`, wait for tool-call approval parking or completion, cast real
+`reviewer`/`finance` decisions when required, then assert the run outcome, schema-validated final output, agent
+tool-call states, reply step, and the cumulative refund ledger:
+
+| Scenario family | Count | Action | Expected outcome | Refund ledger |
+|---|---:|---|---|---|
+| Valid order + amount (4 orders, partial/full amounts) | 12 | reviewer + finance approve | `issued`, refund id `RF-...` | +1 each |
+| Valid order + amount, human denial | 6 | reviewer rejects with a comment | `blocked`, empty `refundId`, denial in summary | 0 |
+| Amount greater than the order amount | 4 | reviewer + finance approve; refund service returns HTTP 422 | `blocked`, tool call `FAILED`, 422 fed back to model | 0 |
+| Zero amount (violates schema `minimum: 0.01`) | 3 | none (no approval parking) | `blocked`, tool call `FAILED` with `Invalid arguments`, never executed | 0 |
+| Unknown order id | 5 | none (no approval parking) | `not_issued`, lookup tool `FAILED` HTTP 404 fed back, refund tool never requested | 0 |
+
+Result from the recorded run (raw JSON: [`loadtest/results/agent-eval.json`](../loadtest/results/agent-eval.json)):
+
+- **30/30 runs `SUCCEEDED`**, all with `agent.stopReason = schema_output` and reply step `SUCCEEDED`.
+- Outcomes: `issued = 12`, `blocked = 13`, `not_issued = 5`; refund ledger rows = **12** (one per issued run, zero
+  for every denied/error scenario).
+- 85 model turns, 55 tool calls, estimated 35,094 prompt + 3,243 completion tokens (mock pricing, ~7,207 micros).
+- Suite duration **9.2 s** on the Testcontainers PostgreSQL (not a throughput benchmark; it is an end-to-end
+  correctness evaluation with real HTTP, approvals and timing waits).
+
+Also covered at the protocol level: `OpenAiCompatibleToolCallingModelTest` runs the OpenAI-compatible adapter
+against a local `HttpServer` stub, asserting native `tools`/`tool_calls` encoding, assistant tool-call + `tool`
+message replay, final answer parsing, usage fallback and retryable/permanent error mapping (3 unit tests). No real
+LLM endpoint is called in the test suite.
+
+Result at the time of writing: `AgentEngineIT` **13/13**, `AgentIT` **2/2**, `AgentEvalIT` **30/30 scenarios**,
+full reactor **157 tests, 0 failures** (`./mvnw test`). What this does **not** show: throughput, latency or cost of
+the agent loop against a real LLM, behaviour under concurrent agents contending for the same approval, or
+token/latency distributions - the scripted model has fixed usage, and the mock model is deterministic and local.
+The `weft.agent.*` timers and counters exist so those measurements can be collected from a real deployment with
+Prometheus.
+
+## Crash experiment D - hard kill while the agent is parked mid-loop for a tool-call approval
+
+Goal: prove the durable agent loop survives a process death between the model requesting a side-effecting tool and
+a human approving it - no transcript, pending tool call or approval state lives only in the dead JVM.
+
+Driver: [`loadtest/agent-chaos.mjs`](../loadtest/agent-chaos.mjs) (HTTP API only; the operator kills/restarts the
+app between subcommands). Recorded output:
+[`loadtest/results/agent-chaos-approve.json`](../loadtest/results/agent-chaos-approve.json).
+
+1. `node loadtest/agent-chaos.mjs start-waiting` submitted `support-agent` (INR 199, `ORD-2087`, `requester`) and
+   got run `aafd70ad-f4b2-4ef2-a863-d255201d2a59` parked in `WAITING_APPROVAL` after 2 model turns:
+   `get_order` was `SUCCEEDED`, `issue_refund_for_order` was `AWAITING_APPROVAL` with
+   `idempotencyKey = aafd70ad-...:resolve:call-2`, and the refund ledger was empty.
+2. Database state before the kill: `resolve | WAITING_APPROVAL | attempt 1 | WAITING_TOOL_APPROVAL | turns 2 |
+   tool_calls 2 | pending call-2 | ledger 0`.
+3. The JVM was force-killed (`Stop-Process -Force`, PID 17712); port 8088 closed. A fresh JVM started (log
+   `Started WeftDemoApplication in 5.622 seconds`, PID 24744).
+4. After restart `GET /api/runs/aafd70ad-...` still showed `WAITING_APPROVAL`, `resolve WAITING_APPROVAL`,
+   `agent WAITING_TOOL_APPROVAL`, the same pending `call-2`, ledger still 0. `resume-approval` then voted as
+   `reviewer` (still `WAITING_APPROVAL`), then `finance`.
+5. The restarted worker resumed from the persisted transcript, executed `issue_refund_for_order` with the same
+   `aafd70ad-...:resolve:call-2` key, got the final schema-valid JSON answer, and ran the `reply` step.
+
+Result (checks all `true` in the recorded JSON): run `SUCCEEDED` in 26,142 ms wall-clock including the restart
+wait; `resolve` `SUCCEEDED` at `agent.status=COMPLETED`, `stopReason=schema_output`, 3 turns, 2 tool calls;
+`issue_refund_for_order` `SUCCEEDED`, `approvedBy=finance`, `refundId=RF-A91F0F8F`, `replayed=false`,
+`ledgerTotal=1`; refund ledger before 0 / after **1**. Event tail: `... agent.tool_call.approval_requested ->
+agent.tool_call.approval_vote_recorded -> agent.tool_call.approved -> agent.tool_call.completed -> agent.turn ->
+agent.completed -> step.succeeded -> step.queued -> step.succeeded -> run.succeeded`.
+
+## Crash experiment E - denial of the parked tool call after the restart
+
+Same kill/restart flow on a second run (`3e4234e6-8fa6-4b64-91f5-0da168d1386e`), but `reviewer` rejects after
+the restart. Recorded output: [`loadtest/results/agent-chaos-deny.json`](../loadtest/results/agent-chaos-deny.json).
+
+- After restart the run was still `WAITING_APPROVAL` with pending `call-2` and ledger 1.
+- `deny-after-restart` rejected with comment "Denied after restart: outside refund window". The restarted worker
+  fed the denial back as a `tool` message, the model returned schema-valid JSON with `status: "blocked"`,
+  `refundId: ""`, and the run **still completed `SUCCEEDED`** with the `reply` step `SUCCEEDED` (7,673 ms).
+- `issue_refund_for_order` ended `DENIED`, `approvedBy=reviewer`, with the denial comment in `error`; refund ledger
+  before 1 / after **1** (no new refund).
+- Event tail: `agent.tool_call.requested -> agent.turn -> agent.tool_call.approval_requested ->
+  agent.tool_call.denied -> agent.tool_call.denied_fed_back -> agent.turn -> agent.completed -> step.succeeded ->
+  step.queued -> step.succeeded -> run.succeeded`.

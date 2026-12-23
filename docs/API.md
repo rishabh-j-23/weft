@@ -128,9 +128,14 @@ SoD off keep working; role-restricted or SoD steps fail closed over unsecured HT
 
 ### Tools — `@AgentTool` + Spring AOP
 
-Write a normal Spring bean with a public, non-static, non-final method that takes exactly one
-`dev.weft.tool.StepContext` parameter and returns any JSON-serialisable value. Annotate it with
-`@dev.weft.tool.AgentTool`:
+Write a normal Spring bean with a public, non-static, non-final method annotated with
+`@dev.weft.tool.AgentTool` and return any JSON-serialisable value. Two signatures are supported:
+
+- **Context-only** (`tool(StepContext ctx)`) for classic `tool` steps and run-input tools - the original signature.
+- **Typed agent tool** (`tool(Args args)` or `tool(Args args, StepContext ctx)`) where `Args` is a concrete record or
+  POJO (optionally annotated with `@ToolParam`). The scanner generates JSON Schema from `Args`, publishes it in the
+  `ToolDefinition` shown to the model, and the agent loop validates model arguments against it before converting the
+  JSON object into `Args` and invoking the method.
 
 ```java
 @Component
@@ -188,8 +193,114 @@ public class CrmTools {
 | `<T> output(String stepKey, Class<T>)` | committed output converted to a record/POJO; throws `IllegalArgumentException` if the step has not committed an output |
 
 `ToolRegistry` can also be used programmatically: `register(name, StepHandler)` (duplicate = error), `find(name)`,
-`contains(name)`, `names()` (sorted), `size()`. A custom `ToolRegistry` bean replaces the auto-configured one and is
-what `WorkflowValidator` checks against.
+`contains(name)`, `names()` (sorted), `size()`. Typed tools register a `ToolDefinition(name, description,
+inputSchema, typedArguments, invoker)` and `findDefinition(name)` returns it; `find(name)` remains the context-only
+`StepHandler` view. A custom `ToolRegistry` bean replaces the auto-configured one and is what `WorkflowValidator`
+checks against.
+
+### Durable agent steps (`agent`)
+
+An `agent` step is a bounded, persisted tool-calling loop owned by the engine. The configured `ToolCallingModel`
+does exactly one model round trip; the engine persists the transcript, executes requested tools, parks for
+per-tool-call human approvals, enforces budgets/guardrails, and resumes after crashes or approval waits.
+
+```java
+// typed tool + schema metadata
+public record IssueRefundArgs(
+        @ToolParam(description = "Order id", pattern = "ORD-[A-Za-z0-9-]+") String orderId,
+        @ToolParam(description = "Amount in INR", minimum = 0.01) BigDecimal amount,
+        @ToolParam(description = "Reason", required = false, maxLength = 200) String reason) {}
+
+@AgentTool(name = "issue_refund_for_order", description = "Issues an idempotent refund")
+public RefundResult issueRefund(IssueRefundArgs args, StepContext ctx) {
+    // ctx.idempotencyKey() == "<runId>:<stepKey>:<toolCallId>"
+    // ctx.toolCallId(), ctx.toolName() are also available for agent tool calls
+    return refunds.post().uri("/refunds").header("Idempotency-Key", ctx.idempotencyKey())...;
+}
+
+// workflow
+Workflow.named("support-agent")
+    .step("resolve", s -> s.retry(3, 300, 2.0, 2000).agent(AgentConfig.builder()
+            .system("You are a careful refund support agent. Return strict JSON {refundId,status,summary}.")
+            .prompt("Order: {{ input.orderId }} | Amount: {{ input.amount }} | {{ input.message }}")
+            .tools("get_order", "issue_refund_for_order")
+            .toolApproval("issue_refund_for_order", new ApprovalConfig(
+                    "Approve refund of INR {{ input.amount }} for {{ input.orderId }}?",
+                    3600, List.of("REVIEWER", "FINANCE"), 2, true))
+            .maxTurns(8).maxToolCalls(6).maxIdenticalToolCalls(2)
+            .expectJson(true).outputSchema(Map.of("type", "object", /* ... */))
+            .build()))
+    .build();
+```
+
+The DSL accepts `.agent(Consumer<AgentConfig.Builder>)`, `.agent(AgentConfig)` or `.agent(system, prompt, tools...)`.
+JSON definitions use `"type": "agent"` and an `agent` block with the same fields:
+
+| `AgentConfig` field | Default | Meaning / validation |
+|---|---|---|
+| `model` | `weft.llm.default-model` | Model name passed to the adapter |
+| `system`, `prompt` | - | Templates rendered with the run root (`input`, `steps`, `run`, `attempt`, `baseUrl`); `prompt` required |
+| `temperature` | `0.0` | 0-2 |
+| `maxTokens` | `512` | 1-16384 per model turn |
+| `tools` | `[]` | Explicit allowlist of registered tool names (max 24, unique, must exist at registration). Only these definitions are exposed to the model |
+| `maxTurns` | `8` | 1-32 model round trips |
+| `maxToolCalls` | `16` | 0-128 tool calls requested across the step |
+| `maxTotalTokens` | unlimited | Optional cap on summed prompt+completion tokens |
+| `maxCostMicros` | unlimited | Optional cap on estimated model cost (micro-dollars) |
+| `maxIdenticalToolCalls` | `2` | 1-10; a third identical `(tool, arguments)` request trips `loop_detected` |
+| `expectJson` | `false` | Final answer must parse as a JSON object (implied by `outputSchema`) |
+| `outputSchema` | none | JSON Schema object for the final answer; invalid answers are sent back to the model for correction within `maxTurns` |
+| `toolApprovals` | `{}` | Map of tool name or `"*"` to an `ApprovalConfig` (same fields/validation as approval steps); exact tool name wins over `"*"` |
+
+**Lifecycle and durability**
+
+- `agent` steps start with `maxAttempts = max(3, retry.maxAttempts)`; every re-claim after an approval or a crash
+  extends `max_attempts` on requeue, so approvals do not consume the model error budget.
+- `agent_state` (one row per step) stores `status`, `model`, `turn_count`, `tool_call_count`, token/cost usage,
+  `pending_tool_call_id`, the JSONB `transcript[]`, `final_output`, `stop_reason`. `agent_tool_calls` stores each
+  model-requested call (`tool_call_id`, unique `sequence`, **unique `idempotency_key` = `<runId>:<stepKey>:<toolCallId>`**,
+  `tool_name`, `arguments`, `status`, `result`/`error`, approval metadata, timings). `agent_tool_decisions` stores
+  per-call human votes (`unique (step_run_id, tool_call_id, subject)`).
+- Each worker pass: bootstrap (create state with system+user messages on first claim) -> deliver missing tool
+  results/feedback -> check `maxTurns` and token/cost budgets -> one model turn persisted atomically with its
+  requested tool-call rows -> guardrails (tool-call budget, budgets, loop detection) -> execute calls one at a
+  time (validate allowlist + schema, park if approval-gated, mark `RUNNING`, invoke tool, commit result and `tool`
+  transcript message together).
+- **Crash recovery:** a call left `RUNNING` by a dead worker is re-executed after lease expiry with the same
+  persisted idempotency key; a crash after the final answer is persisted but before the step completes is healed by
+  the next claim. All agent-table writes lock `step_runs` and verify `(lease_owner, attempt)`.
+- **Approvals:** a gated call parks the step and run in `WAITING_APPROVAL` (no lease held). `POST .../decision` on
+  an agent step resolves the pending call using the tool's `ApprovalConfig`: roles, quorum, SoD, duplicate-vote
+  idempotency / `409 ALREADY_DECIDED` exactly as for approval steps. Approval marks the call `APPROVED` and requeues
+  the step; the next worker executes it. **Rejection marks the call `DENIED` and requeues the step; the worker feeds
+  the denial to the model as a `tool` message** (`{"ok":false,"error":"Tool call ... denied by ..."}`) so the model
+  can finish without the side effect. An expired approval (`timeoutSeconds`) is likewise marked `EXPIRED` and fed
+  back instead of failing the run. Step-level `approvalPrompt`/`approvalExpiresAt` mirror the pending tool call.
+- **Tool errors and validation feedback:** unknown/not-allowlisted tools, arguments failing the JSON Schema, and
+  tool exceptions mark the call `FAILED` and append a `tool` error message for the model; they do not fail the step.
+  Model provider errors (`LlmException`) use the normal step retry policy.
+- **Guardrails:** exceeding `maxTurns`, `maxToolCalls`, token/cost budget, or `maxIdenticalToolCalls` fails the step
+  (non-retryable) and marks agent state `FAILED`; invalid final output on the last allowed turn fails with
+  `invalid_output`. Fatal stops emit `agent.budget_exceeded` (reasons `*_exceeded`), `agent.loop_stopped`
+  (`loop_detected`) and always `agent.guardrail.triggered`.
+- **Final output:** without `expectJson`/`outputSchema` the step output is the final assistant text. With either,
+  the final message must be a JSON object (validated against `outputSchema` when present) and the step output is the
+  parsed JSON object, so downstream steps/templates use `steps.resolve.output.<field>`. `stopReason` is
+  `final_answer`, `json_output` or `schema_output`. Step `llm` usage fields and `weft.llm.*` metrics are populated
+  from the agent's accumulated turns.
+- **Model adapters:** `ToolCallingModel` is a `@FunctionalInterface` (`AgentModelResponse complete(AgentModelRequest)`).
+  `weft.llm.provider=mock` (default) registers `MockAgentModel` (deterministic lookup -> refund -> JSON answer
+  policy); `provider=openai` registers `OpenAiCompatibleToolCallingModel` (native `tools`/`tool_calls` on
+  `/chat/completions`, using the same base URL/key/timeout/pricing properties as the LLM step provider). A user
+  `ToolCallingModel` bean replaces both. `MockAgentModel` emits structured JSON when the system prompt asks for
+  `refundId` / strict JSON, so the demo `support-agent` exercises `outputSchema` offline.
+
+**Agent events** (in addition to step/run events): `agent.started`, `agent.turn`, `agent.output_invalid`,
+`agent.tool_call.requested`, `agent.tool_call.approval_requested`, `agent.tool_call.approval_vote_recorded`,
+`agent.tool_call.approved`, `agent.tool_call.denied`, `agent.tool_call.approval_expired`,
+`agent.tool_call.completed`, `agent.tool_call.failed`, `agent.tool_call.failed_fed_back`,
+`agent.tool_call.denied_fed_back`, `agent.tool_call.expired_fed_back`, `agent.completed`,
+`agent.guardrail.triggered`, `agent.budget_exceeded`, `agent.loop_stopped`.
 
 ### Auto-configuration and overriding
 
@@ -199,7 +310,7 @@ work.
 
 | Auto-configuration | Condition | Beans |
 |---|---|---|
-| `WeftAutoConfiguration` (`before = TaskSchedulingAutoConfiguration`) | `@ConditionalOnClass({JdbcClient, PlatformTransactionManager, MeterRegistry})`, `weft.enabled=true` (missing = true); `@EnableConfigurationProperties(WeftProperties)`, `@EnableScheduling` | `Clock`; `stepExecutor` (virtual threads, `@Bean(name="stepExecutor", destroyMethod="close")`); `HttpClient`; `taskScheduler`; `JsonCodec`; `Expressions`; `ToolRegistry`; `ToolExecutor`; `AgentToolScanner`; `WorkflowStore`; `WorkflowValidator`; `WorkflowService`; `WorkflowRegistrar`; `RunStore`; `StepStore`; `AttemptStore`; `EventStore`; `ApprovalDecisionStore`; `RunViewFactory`; `WeftMetrics`; `Advancer`; `StepLifecycleService`; `RunService`; `ApprovalService`; `LlmPricing`; `MockLlmProvider` or `OpenAiCompatibleLlmProvider`; `LlmExecutor`; `HttpExecutor`; `WorkerLoop`. `WeftMetrics` takes `ObjectProvider<MeterRegistry>` and falls back to an in-process `SimpleMeterRegistry` when the app has no registry bean. |
+| `WeftAutoConfiguration` (`before = TaskSchedulingAutoConfiguration`) | `@ConditionalOnClass({JdbcClient, PlatformTransactionManager, MeterRegistry})`, `weft.enabled=true` (missing = true); `@EnableConfigurationProperties(WeftProperties)`, `@EnableScheduling` | `Clock`; `stepExecutor` (virtual threads, `@Bean(name="stepExecutor", destroyMethod="close")`); `HttpClient`; `taskScheduler`; `JsonCodec`; `Expressions`; `ToolRegistry`; `ToolExecutor`; `AgentToolScanner`; `WorkflowStore`; `WorkflowValidator`; `WorkflowService`; `WorkflowRegistrar`; `RunStore`; `StepStore`; `AttemptStore`; `EventStore`; `ApprovalDecisionStore`; `AgentStateStore`; `AgentToolCallStore`; `AgentToolDecisionStore`; `MockAgentModel` or `OpenAiCompatibleToolCallingModel` (`ToolCallingModel`); `AgentPersistenceService`; `RunViewFactory`; `WeftMetrics`; `Advancer`; `StepLifecycleService`; `AgentLoopExecutor`; `RunService`; `ApprovalService`; `LlmPricing`; `MockLlmProvider` or `OpenAiCompatibleLlmProvider`; `LlmExecutor`; `HttpExecutor`; `WorkerLoop`. `WeftMetrics` takes `ObjectProvider<MeterRegistry>` and falls back to an in-process `SimpleMeterRegistry` when the app has no registry bean. |
 | `WeftSecurityAutoConfiguration` (`weft-spring-security-starter`; `after = WeftAutoConfiguration`, `before = {WeftWebAutoConfiguration, SecurityAutoConfiguration}`) | servlet web app; `SecurityFilterChain` + `HttpSecurity` on classpath; `RunService` bean present; `weft.security.enabled=true` (missing = true) | `SecurityContextPrincipalResolver` (a `PrincipalResolver`), `SecurityFilterChain` (stateless, CSRF off, JSON 401/403, endpoint role rules, `httpBasic` in `mode=basic` or `oauth2ResourceServer().jwt(...)` in `mode=jwt`); backs off if the app defines its own chain/resolver |
 | `WeftWebAutoConfiguration` (`after = WeftAutoConfiguration`) | servlet web app, `DispatcherServlet` + `JdbcClient` on classpath, `RunService` bean present, `weft.http.enabled=true` (missing = true) | `PrincipalResolver` default (returns null — unsecured mode), `RunController`, `WorkflowController`, `StatsController`, `ApiExceptionHandler`, `RequestIdFilter`, `WeftWebConfig` |
 | `WeftAopAutoConfiguration` (`after = WeftAutoConfiguration`) | `Aspect`, `@EnableAspectJAutoProxy`, `MeterRegistry` on classpath, `ToolRegistry` bean present, `weft.aop.enabled=true` (missing = true) | `@EnableAspectJAutoProxy(proxyTargetClass = true)` + `AgentToolAspect` (uses the registry, or a fallback `SimpleMeterRegistry` when none exists) |
@@ -208,9 +319,9 @@ LLM provider selection in `WeftAutoConfiguration`:
 
 | `weft.llm.provider` | No user `LlmProvider` bean | User defines an `LlmProvider` bean |
 |---|---|---|
-| `mock` or absent | `MockLlmProvider` | user's bean (auto provider backs off via `@ConditionalOnMissingBean`) |
-| `openai` | `OpenAiCompatibleLlmProvider` | user's bean |
-| anything else | none — a user `LlmProvider` bean must exist, otherwise `LlmExecutor` creation fails at startup |
+| `mock` or absent | `MockLlmProvider` (and `MockAgentModel` for agent steps) | user's bean (auto provider backs off via `@ConditionalOnMissingBean`) |
+| `openai` | `OpenAiCompatibleLlmProvider` (and `OpenAiCompatibleToolCallingModel`) | user's bean |
+| anything else | none - a user `LlmProvider` bean must exist, otherwise `LlmExecutor` creation fails at startup (a user `ToolCallingModel` bean must also exist for agent steps) |
 
 Every bean uses `@ConditionalOnMissingBean` (the executor uses `@ConditionalOnMissingBean(name="stepExecutor")`),
 so defining e.g. a `@Bean Clock`, `JsonCodec`, `ToolRegistry`, `WorkerLoop`, or `LlmProvider` replaces the
@@ -384,8 +495,8 @@ included because the starter publishes them to the same store.
 #### JSON definition format
 
 Strict JSON: unknown fields are rejected at registration time so typos fail loudly. A step may carry only the
-config block matching its type (`llm`, `http`, `tool` are required for their types; `approval` is optional), and
-a config block for a different type is rejected.
+config block matching its type (`llm`, `http`, `tool`, and `agent` are required for their types; `approval` is
+optional), and a config block for a different type is rejected.
 
 ```json
 {
@@ -437,7 +548,7 @@ a config block for a different type is rejected.
 | `description` | ≤ 500 chars |
 | `steps` | 1–50 steps |
 | `steps[].key` | `[a-zA-Z][a-zA-Z0-9_]{0,39}`, unique, also the key under `steps.<key>.output` |
-| `steps[].type` | `llm`, `http`, `approval`, or `tool` |
+| `steps[].type` | `llm`, `http`, `approval`, `tool`, or `agent` |
 | `steps[].when` | optional SpEL boolean expression (validated at registration) |
 | `retry.maxAttempts` | 1–10 (default 1 when `retry` is omitted) |
 | `retry.initialDelayMs` | 0–60000 (default 250 when `retry` is present but fields are omitted) |
@@ -447,11 +558,12 @@ a config block for a different type is rejected.
 | `http` | required for `http` steps; `url` starts with `http://`, `https://` or a `{{ … }}` placeholder; `method` one of GET/POST/PUT/PATCH/DELETE (default GET); `timeoutSeconds` 1–30 (default 10); header names `[A-Za-z0-9-]{1,64}` |
 | `approval` | optional for `approval` steps; `timeoutSeconds` 1–2592000 (default 3600); `description` is a template rendered when the step parks; when omitted the prompt is `Approve step '<label>'?`; `approverRoles` optional (≤ 10 role names `[A-Za-z][A-Za-z0-9_-]{0,47}`, unique ignoring case; empty = any authenticated approver); `requiredApprovals` 1–10 (default 1); `separationOfDuties` boolean (default false) |
 | `tool` | required for `tool` steps; `name` optional (defaults to the step `key`), must match `[A-Za-z][A-Za-z0-9_.-]{0,63}` and exist in the running `ToolRegistry` at registration time |
+| `agent` | required for `agent` steps; `prompt` required; `temperature` 0-2 (default 0); `maxTokens` 1-16384 (default 512); `tools` unique registered tool names (max 24); `maxTurns` 1-32 (default 8); `maxToolCalls` 0-128 (default 16); `maxTotalTokens` >= 1; `maxCostMicros` >= 0; `maxIdenticalToolCalls` 1-10 (default 2); `outputSchema` non-empty JSON object schema; `toolApprovals` keys `"*"` or tools listed in `tools`, values validated like `approval` (timeout, description template, roles, `requiredApprovals`, SoD) |
 
 **Templates and expressions**
 
 `{{ expression }}` placeholders are rendered in `llm.system`, `llm.prompt`, `http.url`, `http.headers.*`,
-`http.body`, and `approval.description`. `when` is a bare expression (no braces). Tool steps receive typed values
+`http.body`, `approval.description`, `agent.system`, `agent.prompt`, and each `agent.toolApprovals.<tool>.description`. `when` is a bare expression (no braces). Tool steps receive typed values
 through `StepContext` instead of templates; the declarative fields of a tool step (`when`, `retry`, `tool.name`)
 work like any other step.
 
@@ -491,6 +603,11 @@ the limitations in the README. Prefer a Java tool step when payloads need proper
   Return values are normalised to JSON-compatible maps/lists/scalars (`null` → `{}`). `ToolException(retryable)`
   controls retry; any other exception is non-retryable. Duration is recorded on the attempt/step and reported in
   `step.durationMs`.
+- `agent` steps run the durable tool-calling loop described in [Durable agent steps](#durable-agent-steps-agent).
+  Budget/loop/invalid-output guardrails fail the step non-retryably; tool errors and human denials are fed back to
+  the model. Manual retry of a failed agent step clears `agent_state`, `agent_tool_calls` and `agent_tool_decisions`
+  for that step (prior events stay in the audit log) so a fresh loop starts; side effects are still deduplicated by
+  downstream tools when the model reuses tool-call ids/idempotency keys.
 - Retries use exponential backoff `min(initialDelayMs × multiplier^(attempt−1), maxDelayMs)`, rotated by a random
   jitter factor in `[0.8, 1.2]`.
 - An LLM provider failure is retryable for 408, 409, 429, 5xx, timeouts, I/O errors, malformed provider JSON, and
@@ -546,7 +663,8 @@ Returns `RunDetail`:
 | `input` | submitted input |
 | `error` | terminal error message (null unless failed) |
 | `createdAt`, `startedAt`, `finishedAt`, `durationMs` | timestamps; `durationMs` is `finishedAt − createdAt` once terminal, otherwise live |
-| `steps[]` | one entry per materialized step, ordered by `index`: `id`, `key`, `name`, `index`, `type` (`llm`/`http`/`approval`/`tool`), `status`, `attempt`, `maxAttempts`, `scheduledAt`, `startedAt`, `finishedAt`, `durationMs`, `output`, `error`, `approvalPrompt`, `approvalExpiresAt`, `approvedBy`, `decidedAt`, `approvalsRequired` (approval steps), `approverRoles` (approval steps), `separationOfDuties` (boolean, approval steps; from the run snapshot), `approvalTimeoutSeconds` (approval steps; from the run snapshot), `approvalDecisions[]` (`subject`, `roles`, `decision`, `comment`, `decidedAt`), `llm` (`model`, `promptTokens`, `completionTokens`, `costMicros`), `attempts[]` |
+| `steps[]` | one entry per materialized step, ordered by `index`: `id`, `key`, `name`, `index`, `type` (`llm`/`http`/`approval`/`tool`/`agent`), `status`, `attempt`, `maxAttempts`, `scheduledAt`, `startedAt`, `finishedAt`, `durationMs`, `output`, `error`, `approvalPrompt`, `approvalExpiresAt`, `approvedBy`, `decidedAt`, `approvalsRequired` (approval steps), `approverRoles` (approval steps), `separationOfDuties` (boolean, approval steps; from the run snapshot), `approvalTimeoutSeconds` (approval steps; from the run snapshot), `approvalDecisions[]` (`subject`, `roles`, `decision`, `comment`, `decidedAt`), `llm` (`model`, `promptTokens`, `completionTokens`, `costMicros`), `attempts[]`, `agent` (agent steps only) |
+| `steps[].agent` | `status` (`RUNNING`, `WAITING_TOOL_APPROVAL`, `COMPLETED`, `FAILED`), `model`, `turns`, `toolCallCount`, `promptTokens`, `completionTokens`, `costMicros`, `pendingToolCallId`, `stopReason`, `finalOutput`, `transcript[]` (`role`, `content`, `toolCallId`, `toolName`, `toolCalls[]`), `toolCalls[]`: `toolCallId`, `sequence`, `idempotencyKey`, `tool`, `arguments`, `status` (`NEW`, `AWAITING_APPROVAL`, `APPROVED`, `RUNNING`, `SUCCEEDED`, `FAILED`, `DENIED`, `EXPIRED`), `result`, `error`, `approvalPrompt`, `approvalExpiresAt`, `approvedBy`, `decidedAt`, `startedAt`, `finishedAt`, `durationMs`, `decisions[]` (`subject`, `roles`, `decision`, `comment`, `decidedAt`) |
 | `steps[].attempts[]` | `attempt`, `status` (`RUNNING`, `WAITING`, `SUCCEEDED`, `FAILED`, `LEASE_EXPIRED`, `APPROVED`, `REJECTED`, `EXPIRED`), `error`, `startedAt`, `finishedAt`, `durationMs` |
 | `events[]` | append-only audit trail, ordered by `seq`: `seq`, `type`, `payload`, `createdAt` |
 
@@ -556,6 +674,12 @@ Step statuses: `QUEUED`, `RUNNING`, `RETRY_SCHEDULED`, `WAITING_APPROVAL`, `SUCC
 Event types: `run.created`, `step.queued`, `step.skipped`, `step.succeeded`, `step.attempt_failed`,
 `step.retry_scheduled`, `step.lease_expired`, `step.retry_requested`, `step.failed`, `approval.requested`,
 `approval.vote_recorded`, `approval.approved`, `approval.rejected`, `approval.expired`, `run.succeeded`, `run.failed`.
+Agent steps add: `agent.started`, `agent.turn`, `agent.output_invalid`, `agent.tool_call.requested`,
+`agent.tool_call.approval_requested`, `agent.tool_call.approval_vote_recorded`, `agent.tool_call.approved`,
+`agent.tool_call.denied`, `agent.tool_call.approval_expired`, `agent.tool_call.completed`,
+`agent.tool_call.failed`, `agent.tool_call.failed_fed_back`, `agent.tool_call.denied_fed_back`,
+`agent.tool_call.expired_fed_back`, `agent.completed`, `agent.guardrail.triggered`, `agent.budget_exceeded`,
+`agent.loop_stopped`.
 
 `step.retry_scheduled` payload has `reason: "error" | "lease_expired"`, `delayMs`, `attempt`, `nextAttempt`.
 `step.retry_requested` payload has `step`, `index`, `attempt` (the attempt number kept), `maxAttempts` (new budget),
@@ -591,8 +715,18 @@ curl -s -u finance:finance -X POST localhost:8088/api/runs/$RUN_ID/steps/$STEP_I
 | `decision` | `approve` or `reject` (case-insensitive, required) |
 | `comment` | optional, ≤ 500 chars |
 | `decidedBy` | only used in unsecured mode; ≤ 80 chars, defaults to `reviewer` |
+| `toolCallId` | optional, agent steps only (≤ 120 chars): must match the pending tool call; when omitted it is taken from the agent state's `pendingToolCallId`. A mismatch is `409 TOOL_CALL_MISMATCH` |
 
 Returns `200` with the updated `RunDetail` (which may still be `WAITING_APPROVAL` after a partial approval).
+
+- **Agent tool-call approvals:** when the step is an `AGENT` step, the pending call is resolved against its
+  `toolApproval` policy with the same role/quorum/SoD checks. A partial approval records
+  `agent.tool_call.approval_vote_recorded`; the final approval emits `agent.tool_call.approved`, marks the call
+  `APPROVED`, closes the waiting attempt as `APPROVED`, requeues the step and returns the run to `RUNNING` so a
+  worker resumes the loop. A rejection emits `agent.tool_call.denied`, marks the call `DENIED`, requeues the step
+  and returns the run to `RUNNING`; the worker then feeds the denial back to the model as a tool message (the run
+  does **not** fail). Idempotent replay/conflict, `403 ROLE_REQUIRED`/`SELF_APPROVAL_FORBIDDEN`/`SOD_UNVERIFIABLE`
+  and `409 APPROVAL_NOT_PENDING`/`RUN_NOT_WAITING` behave the same as step-level approvals.
 
 - **Approve (quorum pending):** if fewer than `requiredApprovals` distinct approvals exist, the vote is recorded
   (`approval.vote_recorded`), the step/run remain `WAITING_APPROVAL`, and the response shows the vote in
@@ -635,6 +769,9 @@ claims the step.
 - **Failed approval steps** restart with a fresh decision round: rows in `approval_decisions` for that step are
   cleared (prior `approval.vote_recorded` / `approval.rejected` events remain in the audit trail) and the step
   parks again with its snapshotted prompt/policy and a new timeout. A previously used approver may vote again.
+- **Failed agent steps** reset their durable loop state: `agent_tool_decisions`, `agent_tool_calls` and
+  `agent_state` rows for that step are deleted (prior `agent.*` events remain in the audit trail) so the next
+  attempt starts from the system+user prompt again. The attempt counter is kept as always.
 - Appends `step.retry_requested` with `{step, index, attempt, maxAttempts, previousError, requestedBy}` and
   increments `weft_steps_manual_retries_total{type}`.
 - Errors: `404 RUN_NOT_FOUND`; `409 RUN_NOT_FAILED` when the run is not `FAILED` (including `RUNNING`,
@@ -657,6 +794,14 @@ depending on demo tables.
   "runsByStatus": { "RUNNING": 0, "WAITING_APPROVAL": 0, "SUCCEEDED": 1362, "FAILED": 0 },
   "stepRetries": 201,
   "leaseRecoveries": 1,
+  "agentSteps": 12,
+  "agentTurns": 31,
+  "agentToolCalls": 24,
+  "agentPendingToolApprovals": 0,
+  "agentDeniedToolCalls": 1,
+  "agentPromptTokens": 8420,
+  "agentCompletionTokens": 1930,
+  "agentCostMicros": 2421,
   "refundsInLedger": 1361,
   "llmPromptTokens": 275752,
   "llmCompletionTokens": 126785,
@@ -665,6 +810,8 @@ depending on demo tables.
 ```
 
 `stepRetries` counts `step.retry_scheduled` events; `leaseRecoveries` counts attempts with status `LEASE_EXPIRED`.
+The `agent*` fields aggregate `agent_state` / `agent_tool_calls` (`agentToolCalls` = all recorded calls,
+`agentPendingToolApprovals` = calls in `AWAITING_APPROVAL`, `agentDeniedToolCalls` = calls in `DENIED`).
 
 ## Demo application endpoints (`weft-demo`)
 
@@ -759,9 +906,16 @@ All meters carry `application="weft"` (demo sets `management.metrics.tags.applic
 | `weft_llm_cost_micros_total` | counter | `model` | List-price cost estimate (micro-dollars) |
 | `weft_tool_invocations_total` | counter (**AOP**) | `tool`, `outcome` (`success`, `error`) | Calls to `@AgentTool` methods, recorded by `AgentToolAspect` |
 | `weft_tool_duration_seconds` | timer (histogram buckets, **AOP**) | `tool`, `outcome` | Wall-clock time inside `@AgentTool` methods |
+| `weft_agent_turns_total` | counter | `outcome` (`tools`, `final`) | Durable agent model turns persisted |
+| `weft_agent_tool_calls_total` | counter | `tool`, `outcome` (`succeeded`, `failed`) | Agent tool calls committed by the engine |
+| `weft_agent_tool_duration_seconds` | timer (histogram buckets) | `tool`, `outcome` | Duration of a durable agent tool call (including failed/denied validation paths) |
+| `weft_agent_tool_approvals_total` | counter | `outcome` (`requested`, `voted`, `approved`, `rejected`, `expired`) | Dynamic per-tool-call approval lifecycle |
+| `weft_agent_guardrails_total` | counter | `reason` (`max_turns_exceeded`, `max_tool_calls_exceeded`, `token_budget_exceeded`, `cost_budget_exceeded`, `loop_detected`, `invalid_output`) | Agent guardrails triggered |
+| `weft_agent_steps_completed_total` | counter | `stopReason` (`final_answer`, `json_output`, `schema_output`) | Completed agent steps |
+| `weft_agent_step_turns_total`, `weft_agent_step_tool_calls_total` | counters | - | Sum of turns / tool calls across completed agent steps |
 
 `AgentToolAspect` records the tool metrics around every annotated method invocation (excluding the engine's
-retry/backoff wait). The provisioned Grafana dashboard has 24 panels including tool invocation rate and tool
+retry/backoff wait). The provisioned Grafana dashboard has 30 panels including agent turns/tool calls/approvals/guardrails/agent-tool latency, tool invocation rate and tool
 duration p50/p95/p99 by tool. `WeftMetrics` pre-registers the engine's known zero-event counters (step attempts by
 type/outcome, retries by type/reason, skipped, stale completions, manual retries, approval requested/votes/decisions)
 at 0 so stat panels show `0` on a healthy system instead of "No data"; run finished/submitted stat panels use
@@ -792,7 +946,7 @@ demo's `application.yml` maps the environment variables below. Any property can 
 | `WEFT_WORKER_LEASE_DURATION_MS` | `weft.worker.lease-duration-ms` | `10000` | How long a claimed step's lease lasts without a heartbeat |
 | `WEFT_WORKER_HEARTBEAT_INTERVAL_MS` | `weft.worker.heartbeat-interval-ms` | `2000` | Lease-extension interval |
 | `WEFT_WORKER_REAPER_INTERVAL_MS` | `weft.worker.reaper-interval-ms` | `2000` | Sweep interval for expired leases and approvals |
-| `WEFT_LLM_PROVIDER` | `weft.llm.provider` | `mock` | `mock` (offline, deterministic), `openai` (any OpenAI-compatible `/chat/completions`), or anything else when you supply your own `LlmProvider` bean |
+| `WEFT_LLM_PROVIDER` | `weft.llm.provider` | `mock` | `mock` (offline, deterministic), `openai` (any OpenAI-compatible `/chat/completions`), or anything else when you supply your own `LlmProvider` bean. Also selects `MockAgentModel` / `OpenAiCompatibleToolCallingModel` for `agent` steps (override both with your own `ToolCallingModel` bean) |
 | `WEFT_LLM_BASE_URL` | `weft.llm.base-url` | `https://api.openai.com/v1` | Provider base URL when `openai` |
 | `WEFT_LLM_API_KEY` | `weft.llm.api-key` | empty | Provider key when `openai` |
 | `WEFT_LLM_MODEL` | `weft.llm.default-model` | `gpt-4o-mini` | Default model for `llm` steps without `model` |

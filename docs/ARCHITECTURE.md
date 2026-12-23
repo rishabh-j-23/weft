@@ -1,9 +1,11 @@
 # Architecture
 
 Weft is a durable workflow framework for AI-agent style workflows: sequential steps of type `llm`, `http`,
-`approval`, and Java `tool`, persisted in PostgreSQL. The design goal is **crash-safe, at-least-once step execution
-with durable human-in-the-loop pauses and idempotent tools**, implemented with ordinary Spring Boot + JDBC and
-no external workflow/orchestration dependency.
+`approval`, Java `tool`, and durable `agent`, persisted in PostgreSQL. The design goal is **crash-safe,
+at-least-once step execution with durable human-in-the-loop pauses and idempotent tools**, implemented with
+ordinary Spring Boot + JDBC and no external workflow/orchestration dependency. An `agent` step is a bounded
+tool-calling loop owned by the engine: its transcript, tool calls, tool-call approvals and usage are persisted, so
+a crash, a rolling deploy or a multi-hour approval wait resumes exactly where the loop stopped.
 
 It is packaged **framework-first**: a reusable core, a Spring Boot starter, an optional Spring Security starter,
 and a demo application that shows them in use. The engine's mechanisms (claiming, leases, fencing, retries,
@@ -97,7 +99,7 @@ the request id.
                      └───────────────────────────────────────────────────────────────────────────────────────┘
                                               │ /actuator/prometheus                      ▲ WorkflowRegistrar
                                               ▼                                           │ publishes Workflow beans
-                          Prometheus (5 s scrape) ──▶ Grafana (provisioned "weft" dashboard, 24 panels)
+                          Prometheus (5 s scrape) ──▶ Grafana (provisioned "weft" dashboard, 30 panels)
 ```
 
 ## Package map
@@ -106,6 +108,7 @@ the request id.
 
 | Package | Responsibility |
 |---|---|
+| `agent` | `AgentLoopExecutor` (durable tool-calling loop), `AgentPersistenceService` (fenced transcript/tool-call writes), `AgentStateStore`, `AgentToolCallStore`, `AgentToolDecisionStore`, `AgentState`, `AgentToolCall`, `AgentToolDecision`, `ToolCallingModel` SPI, `MockAgentModel`, `OpenAiCompatibleToolCallingModel` |
 | `api` | `ApiException` (int status + stable code + factories incl. `forbidden`) |
 | `auth` | `Principal` (subject + normalised role names; `ROLE_` stripped, case-insensitive matching) |
 | `common` | `JsonCodec` (lenient mapper, strict workflow mapper, typed `convert`, JSON `normalize`), `RowSupport` |
@@ -113,10 +116,10 @@ the request id.
 | `engine` | `WorkerLoop` (poll, execute, heartbeat, reap), `StepLifecycleService` (fenced transitions), `Advancer` (guards and next-step queueing), `Expressions` (sandboxed SpEL), `WeftMetrics` |
 | `executor` | `LlmExecutor`, `LlmProvider`, `MockLlmProvider`, `OpenAiCompatibleLlmProvider`, `LlmPricing`, `HttpExecutor` |
 | `run` | `RunService`, `ApprovalService` (roles, quorum, SoD, vote idempotency), `ApprovalDecisionStore`, `RunStore`, `StepStore`, `AttemptStore`, `EventStore`, `RunViewFactory`, `RunViews` |
-| `workflow` | `WorkflowDefinition`, `StepDefinition`, `LlmConfig`, `HttpConfig`, `ApprovalConfig` (description, timeout, approverRoles, requiredApprovals, separationOfDuties), `ToolConfig`, `RetryPolicy`, `WorkflowValidator`, `WorkflowStore`, `WorkflowService` |
-| `workflow.dsl` | `Workflow` (`Builder`), `StepBuilder` — the typed Java DSL |
-| `tool` | `StepContext`, `StepHandler`, `ToolRegistry`, `ToolExecutor`, `ToolException` |
-| resources | `db/migration/V1__init.sql` (engine schema), `V2__approval_authorization.sql` (`runs.created_by`, `approval_decisions`) |
+| `workflow` | `WorkflowDefinition`, `StepDefinition`, `LlmConfig`, `HttpConfig`, `ApprovalConfig` (description, timeout, approverRoles, requiredApprovals, separationOfDuties), `ToolConfig`, `AgentConfig` (model, system/prompt, tool allowlist, budgets, loop detection, output schema, per-tool approvals), `RetryPolicy`, `WorkflowValidator`, `WorkflowStore`, `WorkflowService` |
+| `workflow.dsl` | `Workflow` (`Builder`), `StepBuilder` - the typed Java DSL (incl. `.agent(...)`) |
+| `tool` | `StepContext`, `StepHandler`, `ToolRegistry`, `ToolDefinition`, `ToolExecutor`, `ToolException`, `AgentTool` (starter annotation), `ToolParam`, `ToolSchemaGenerator`, `JsonSchemaValidator` |
+| resources | `db/migration/V1__init.sql` (engine schema), `V2__approval_authorization.sql` (`runs.created_by`, `approval_decisions`), `V3__agent_steps.sql` (`agent_state`, `agent_tool_calls`, `agent_tool_decisions`) |
 
 **`weft-spring-boot-starter`** (`dev.weft.*`)
 
@@ -143,12 +146,13 @@ the request id.
 |---|---|
 | `WeftDemoApplication` | `@SpringBootApplication` (scans only `dev.weft.demo`; everything weft comes from the starters) |
 | `DemoSecurityConfiguration` | Demo-only in-memory `UserDetailsService` (`requester`, `reviewer`, `finance`, `admin`) with BCrypt cost 4 for local HTTP Basic |
-| `WorkflowConfiguration` | `@Bean Workflow refundTriage()` (two-approver REVIEWER/FINANCE policy, SoD) and `@Bean Workflow crashProbe()` |
-| `tools.CrmTools`, `tools.RefundTools` | `@Component` beans with `@AgentTool` methods; call the demo CRM/refunds over `RestClient` |
+| `WorkflowConfiguration` | `@Bean Workflow refundTriage()` (two-approver REVIEWER/FINANCE policy, SoD), `@Bean Workflow supportAgent()` (durable agent with typed tools, per-tool approval and output schema) and `@Bean Workflow crashProbe()` |
+| `tools.CrmTools`, `tools.RefundTools` | `@Component` beans with context-only `@AgentTool` methods; call the demo CRM/refunds over `RestClient` |
+| `tools.AgentTools` (+ `OrderLookupArgs`, `IssueRefundArgs`) | typed `@AgentTool` tools for the `support-agent` workflow (`get_order`, `issue_refund_for_order`) using `@ToolParam` schema metadata |
 | `tools.*` records/helpers | `RefundInput`, `TriageResult`, `CrmOrder`, `RefundResult`, `RefundRequest`; `ToolNames` constants shared by DSL and annotations; `ToolHttp` error mapping; `DemoClientConfiguration` builds the `RestClient` |
 | `DemoController`, `DemoData`, `DemoOrder`, `DemoRefundStore` | Stand-in CRM (transient faults, `delayMs`) and refunds ledger; `DemoRefundStore implements StatsExtension` to add `refundsInLedger` to `/api/stats` |
 | resources | `application.yml` (env-var mapping), `logback-spring.xml` (MDC pattern), `static/` dashboard |
-| tests | `EngineIT`, `ApprovalAuthorizationIT`, `EndToEndIT`, `SecurityIT`, `MultiInstanceIT`, `ApiKeySecurityIT`, `support/*` |
+| tests | `EngineIT`, `ApprovalAuthorizationIT`, `AgentEngineIT`, `AgentIT`, `EndToEndIT`, `SecurityIT`, `JwtSecurityIT`, `ManualRetryIT`, `MultiInstanceIT`, `ApiKeySecurityIT`, `support/*` |
 
 No application has to component-scan `dev.weft`; the starter is discovered through Spring Boot's
 `AutoConfiguration.imports`. The demo's test contexts point at `WeftDemoApplication` explicitly.
@@ -299,6 +303,90 @@ log line carries the run and step. Metrics failures are caught so instrumentatio
 `outcome` tag is `success` or `error`; the exception (including its `ToolException.retryable` flag) propagates
 unchanged. When `weft.aop.enabled=false` or AspectJ is absent, no aspect/proxy exists and the registry's handler
 invokes the bean directly.
+
+## Durable agent steps (`agent`)
+
+An `agent` step is the engine's alternative to letting a model framework run a hidden in-memory tool loop. The
+adapter is deliberately stateless: `ToolCallingModel.complete(AgentModelRequest)` performs exactly one model round
+trip and returns an `AgentModelResponse` (assistant message, tool calls, token/cost usage). Everything that makes
+the loop durable lives in the engine.
+
+### Components and data
+
+| Component | Responsibility |
+|---|---|
+| `AgentLoopExecutor` | One worker pass of the loop: bootstrap, deliver pending results/feedback, budget checks, one model turn, guardrail checks, sequential tool execution, completion. All writes go through `AgentPersistenceService`. |
+| `AgentPersistenceService` | Fenced transactions for agent state: bootstrap (`agent.started`), record assistant turn + tool-call rows, mark running, park for approval, commit tool result + `tool` transcript message, complete, record guardrail. Every method locks `step_runs` and checks `(lease_owner, attempt)`. |
+| `AgentStateStore` | `agent_state`: one row per step (`status`, model, turn/tool-call counters, prompt/completion tokens, cost, `pending_tool_call_id`, JSONB `transcript`, `final_output`, `stop_reason`). |
+| `AgentToolCallStore` | `agent_tool_calls`: one row per model-requested call, inserted **before execution**, with unique `idempotency_key = <runId>:<stepKey>:<toolCallId>`; status lifecycle `NEW -> AWAITING_APPROVAL -> APPROVED -> RUNNING -> SUCCEEDED/FAILED/DENIED/EXPIRED`; approval metadata, result/error, timings. |
+| `AgentToolDecisionStore` | `agent_tool_decisions`: per-call human votes, `UNIQUE(step_run_id, tool_call_id, subject)`. |
+| `ToolDefinition` / `ToolSchemaGenerator` / `JsonSchemaValidator` | Typed tool metadata: generated JSON Schema from record/POJO arguments (`@ToolParam`), argument validation in the loop, and final-answer output-schema validation. |
+| `MockAgentModel`, `OpenAiCompatibleToolCallingModel` | Offline deterministic adapter and OpenAI-compatible `/chat/completions` native tool-calling adapter; a user `ToolCallingModel` bean replaces either. |
+
+Migration `V3__agent_steps.sql` adds the three tables with cascades from `step_runs`, a unique idempotency key,
+`(step_run_id, sequence)` uniqueness, a partial index for open calls, and the decision uniqueness constraint.
+
+### One loop iteration
+
+```
+claim step (attempt N, lease owner W)
+  └─ AgentLoopExecutor.execute
+       ├─ render agent.system / agent.prompt with the sandboxed expression root
+       ├─ bootstrap: create agent_state with system+user messages on first claim (agent.started)
+       └─ repeat
+            ├─ for calls in sequence without a tool message:
+            │    DENIED / EXPIRED / FAILED  -> append tool error message (denied_fed_back / expired_fed_back)
+            │    AWAITING_APPROVAL          -> park again (race/crash safety)
+            │    NEW / APPROVED / RUNNING   -> validate allowlist + schema
+            │         approval policy && NEW -> parkForToolApproval (run WAITING_APPROVAL, release lease)
+            │         else mark RUNNING -> execute tool with StepContext.idempotencyKey()
+            │              -> finishToolCall (result/error + tool message in one tx)
+            ├─ if turn_count >= maxTurns / token or cost budget exhausted -> guardrail (fatal)
+            ├─ model.complete(request)   [one round trip, adapter has no loop]
+            ├─ recordAssistantTurn: transcript + tool-call rows + usage in one tx
+            ├─ guardrails: maxToolCalls, token/cost over budget, identical-call loop detection
+            ├─ no tool calls -> validate JSON/outputSchema (feedback loop or final output)
+            │                    -> persistence.complete -> lifecycle.complete (fenced)
+            └─ tool calls -> next iteration executes them
+```
+
+### Crash, approval and retry matrix
+
+| Where the worker dies / waits | State left in PostgreSQL | What happens next |
+|---|---|---|
+| After lease claim, before bootstrap | step `RUNNING` with expired lease | Reaper marks attempt `LEASE_EXPIRED`, requeues; next claim creates `agent_state`. |
+| After an assistant turn is committed | transcript ends with assistant tool call(s); calls `NEW` | Next claim skips the model and executes the calls; the turn is never asked for twice. |
+| While a tool is executing | call `RUNNING`, step `RUNNING` | Lease expiry requeues; next claim re-executes the call with the **same persisted idempotency key**; the tool (or its downstream ledger) deduplicates. |
+| After tool result commit, before next model call | tool message present in transcript | Next claim goes straight to the model turn. |
+| After final `agent_state.complete`, before `lifecycle.complete` | agent state `COMPLETED` with `final_output`; step `RUNNING` | Next claim sees `COMPLETED` and completes the step with the stored output. |
+| Parked for tool-call approval | step + run `WAITING_APPROVAL`, no lease, call `AWAITING_APPROVAL` | Human decision (any instance) marks the call and requeues the step (`APPROVED` or `DENIED`); timeout marks it `EXPIRED` and requeues. Next claim resumes from the transcript. |
+| Human rejects the tool call | call `DENIED`, transcript has the assistant tool-call message but no tool result | Next claim appends `{"ok":false,"error":"... denied ..."}` as the `tool` message; the model finishes without the side effect; run succeeds. |
+| Guardrail trips | `recordGuardrail` marks agent state `FAILED` + event, then `lifecycle.fail` fails the step/run | Admin manual retry deletes agent rows for the step and starts a fresh loop with the same attempt counter. |
+
+### Locks, fencing and transactions
+
+Agent persistence methods follow the engine lock order. `parkForToolApproval` locks `step_runs` then `runs`;
+`recordAssistantTurn`, `markToolRunning`, `finishToolCall`, `appendToolResult`, `complete` and `recordGuardrail`
+lock `step_runs` and verify ownership before touching agent tables. `ApprovalService` already holds the
+`step_runs` then `runs` locks when it marks a tool call and requeues the step. `StepLifecycleService.expireApprovals`
+reuses the same locks for expired tool-call approvals. A stale worker therefore cannot append a transcript message,
+move a tool call, or complete the step after its lease was taken over; it increments the stale-completion metric.
+
+### Approvals and guardrails
+
+`toolApprovals` maps a tool name (or `"*"`) to the same `ApprovalConfig` used by approval steps. `ApprovalService`
+detects `StepType.AGENT`, resolves the pending call from `agent_state.pending_tool_call_id` (or validates the
+request's optional `toolCallId`), reuses `authorize(...)` for roles and separation of duties, and applies the same
+quorum/idempotent-vote/conflict rules. Approval and denial both requeue the step with an extended `max_attempts`
+so dynamic approvals never consume the agent's error retry budget. An approval timeout is treated as a denial fed
+back to the model, not as a failed run.
+
+Guardrails are enforced at two points: before each model turn (turn count, already-exhausted budgets) and right
+after persisting a turn (tool-call count, token/cost overrun, identical-call loop detection). Fatal guardrails use
+`GuardrailException` inside `AgentLoopExecutor`, which records `agent.budget_exceeded` / `agent.loop_stopped` +
+`agent.guardrail.triggered` and marks state `FAILED` before the fenced `lifecycle.fail`. Invalid final output is
+non-fatal while turns remain: corrective user feedback is appended and persisted, the model is called again, and
+only exhausting `maxTurns` produces a fatal `invalid_output` guardrail.
 
 ## Approval authorization and security starters
 
@@ -605,6 +693,9 @@ the database clock, not application clocks.
 - `tool`: build a `StepContext` snapshot and call `ToolExecutor.execute`; a `ToolException` becomes
   `lifecycle.fail(error, retryable, durationMs, jitter)`; success calls `lifecycle.complete`.
 - `approval`: render the prompt and call `lifecycle.parkForApproval(step, workerId, prompt, timeoutSeconds)`.
+- `agent`: call `AgentLoopExecutor.execute(step, definition, root, run, workerId)`. The executor runs one worker
+  pass of the persisted loop described in [Durable agent steps](#durable-agent-steps-agent): it either parks the
+  step for a tool-call approval, completes it through `lifecycle.complete`, or fails it through `lifecycle.fail`.
 - Any unexpected `RuntimeException` is logged and treated as a non-retryable failure. The permit is released and
   `poll()` is called again in `finally`.
 
@@ -736,7 +827,7 @@ sandbox property.
   `weft.tool.duration{tool,outcome}` with percentile histograms, using the app's registry or its own fallback
   `SimpleMeterRegistry`. These are emitted by the starter, independent of `WeftMetrics`, and appear in Grafana's
   "Tool steps — @AgentTool AOP" row (invocation rate by tool, duration p50/p95/p99 by tool). The provisioned
-  dashboard has 24 panels.
+  dashboard has 30 panels (including the durable agent loop).
 - **Tests:** in tests, `/actuator/prometheus` is only registered with `@AutoConfigureObservability` on the demo's
   integration-test base class.
 - **Health:** liveness/readiness probe groups enabled (demo actuator); details hidden.

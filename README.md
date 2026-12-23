@@ -5,10 +5,12 @@
 **A durable execution framework for AI agents — crash-safe workflows in Java 21 + Spring Boot + PostgreSQL.**
 
 Weft is a Spring Boot starter plus a small engine for AI-agent style workflows: sequential `llm`, `http`,
-`approval`, and Java `tool` steps that survive process crashes, retry transient failures with backoff, pause for
-human review without holding a thread, enforce role-based approval policies, and make retried side effects safe
-through idempotency keys. PostgreSQL is both the queue and the state store — no broker, no external workflow
-service, and every state transition is an explicit transaction you can read in the SQL.
+`approval`, Java `tool`, and durable **`agent`** steps that survive process crashes, retry transient failures with
+backoff, pause for human review without holding a thread, enforce role-based approval policies, and make retried
+side effects safe through idempotency keys. An `agent` step is a persisted tool-calling loop: the model can request
+registered tools over several turns, every tool call is checkpointed with its own idempotency key before it runs,
+and a human approval gate can park the whole run mid-loop. PostgreSQL is both the queue and the state store - no
+broker, no external workflow service, and every state transition is an explicit transaction you can read in the SQL.
 
 Workflows and tools are **Java first**: declare workflows as `Workflow` beans with a typed DSL and expose tools as
 `@AgentTool` bean methods. Approvals are policy-aware (eligible roles, quorum, separation of duties), and an
@@ -16,10 +18,10 @@ optional Spring Security starter wires HTTP Basic or OAuth2/JWT into the API. Th
 
 | Module | What it is |
 |---|---|
-| **`weft-core`** | Engine, stores, workflow model + Java DSL, approval authorization, tool SPI, sandboxed SpEL expressions, Flyway migrations. No web layer. |
-| **`weft-spring-boot-starter`** | Spring Boot auto-configuration (every bean overridable), optional JSON HTTP API, `@AgentTool` discovery, a Spring AOP aspect that times/instruments tool calls, and the bundled customizable **`/weft/` operations dashboard**. |
+| **`weft-core`** | Engine, stores, workflow model + Java DSL, approval authorization, tool SPI (typed tools + JSON Schema), durable agent loop + tool-calling model SPI, sandboxed SpEL expressions, Flyway migrations. No web layer. |
+| **`weft-spring-boot-starter`** | Spring Boot auto-configuration (every bean overridable), optional JSON HTTP API, `@AgentTool` discovery (context-only and typed agent tools), a Spring AOP aspect that times/instruments tool calls, and the bundled customizable **`/weft/` operations dashboard** with an agent timeline. |
 | **`weft-spring-security-starter`** | Optional Spring Security auto-configuration: stateless filter chain, HTTP Basic or OAuth2 resource server (JWT), JSON 401/403, endpoint role gates, and the `PrincipalResolver` that feeds authenticated identities into approval policies. |
-| **`weft-demo`** | Sample app built on both starters: `refund-triage` and `crash-probe` as Java workflow beans, tools using `RestClient`, sign-in dashboard, demo accounts, stand-in CRM/refunds endpoints, actuator, integration tests. |
+| **`weft-demo`** | Sample app built on both starters: `refund-triage`, `support-agent` (durable tool-calling agent) and `crash-probe` as Java workflow beans, tools using `RestClient`, sign-in dashboard, demo accounts, stand-in CRM/refunds endpoints, actuator, integration tests. |
 
 The demo is the runnable showcase of the framework — not the framework itself. A separate consumer application,
 [`weft-expense-approval`](https://github.com/rishabh-j-23/weft-expense-approval) (a sibling repository, not part of
@@ -168,6 +170,90 @@ Throw `new ToolException(message, retryable)` to classify failures; any other ex
 failure. Return any JSON-serialisable value (records become JSON objects). `StepContext` also exposes `runId()`,
 `stepKey()`, `attempt()`, `baseUrl()`, `input(field, type)`, `outputs()` and `hasOutput(stepKey)`.
 
+### Durable agent steps (`agent`)
+
+A tool-calling loop is easy to write in memory and hard to make durable: process death loses the transcript, a
+retried loop can fire the same refund twice, and a human approval in the middle of a loop cannot hold a thread.
+Weft's `agent` step makes the loop itself engine state. The model adapter performs one round trip at a time; the
+engine persists every turn, executes tools through the same `@AgentTool` registry, and parks/resumes the step
+across workers and deployments.
+
+```java
+@Bean
+Workflow supportAgent() {
+    return Workflow.named("support-agent")
+            .step("resolve", s -> s.name("Resolve refund with durable agent").retry(3, 300, 2.0, 2000)
+                    .agent(AgentConfig.builder()
+                            .system("You are a careful refund support agent. Finish with strict JSON "
+                                    + "{\"refundId\":\"\",\"status\":\"\",\"summary\":\"\"}.")
+                            .prompt("Order: {{ input.orderId }} | Amount: {{ input.amount }} | {{ input.message }}")
+                            .tools("get_order", "issue_refund_for_order")
+                            .toolApproval("issue_refund_for_order", new ApprovalConfig(
+                                    "Approve refund of INR {{ input.amount }} for {{ input.orderId }}?",
+                                    3600, List.of("REVIEWER", "FINANCE"), 2, true))
+                            .maxTurns(8).maxToolCalls(6).maxIdenticalToolCalls(2)
+                            .expectJson(true)
+                            .outputSchema(Map.of("type", "object",
+                                    "properties", Map.of("refundId", Map.of("type", "string"),
+                                            "status", Map.of("type", "string"),
+                                            "summary", Map.of("type", "string")),
+                                    "required", List.of("refundId", "status", "summary")))
+                            .build()))
+            .step("reply", s -> s.llm("You are a warm, concise customer support agent.",
+                    "Reply to {{ input.customerName }}. Outcome: {{ steps.resolve.output.summary }}"))
+            .build();
+}
+```
+
+Typed agent tools are ordinary `@AgentTool` methods whose first parameter is a record/POJO; the scanner turns the
+class into JSON Schema (with optional `@ToolParam` docs/bounds) and the engine validates every model call against it:
+
+```java
+public record IssueRefundArgs(
+        @ToolParam(description = "Order id", pattern = "ORD-[A-Za-z0-9-]+") String orderId,
+        @ToolParam(description = "Amount in INR", minimum = 0.01) BigDecimal amount,
+        @ToolParam(description = "Short reason", required = false, maxLength = 200) String reason) {}
+
+@AgentTool(name = "issue_refund_for_order", description = "Issues a refund for an order")
+public RefundResult issueRefund(IssueRefundArgs args, StepContext ctx) {
+    // ctx.idempotencyKey() == "<runId>:<stepKey>:<toolCallId>", persisted before this call executes
+    return refunds.post().uri("/refunds")
+            .header("Idempotency-Key", ctx.idempotencyKey())
+            .body(new RefundRequest(args.orderId(), args.amount(), args.reason()))
+            .retrieve().body(RefundResult.class);
+}
+```
+
+What the engine guarantees (and what the tests exercise):
+
+- **Checkpointed turns.** The assistant message, requested tool calls and usage counters are committed in one
+  fenced transaction (`agent_state`, `agent_tool_calls`); a crash never loses or re-asks for a model turn.
+- **Per-call idempotency.** `<runId>:<stepKey>:<toolCallId>` is stored before the tool executes. A tool call left
+  `RUNNING` by a dead worker is re-executed after lease recovery with the **same** key, so an idempotent tool
+  (like the demo refund service) produces exactly one side effect.
+- **Mid-loop human approval.** `toolApproval` uses the same `ApprovalConfig` semantics as approval steps (roles,
+  distinct-approver quorum, separation of duties, timeout). The run parks in `WAITING_APPROVAL` with no lease; the
+  decision endpoint works unchanged (optional `toolCallId`, inferred when omitted). Approval marks the call
+  `APPROVED` and requeues the agent step; **rejection is fed back to the model as a `tool` error message** so it can
+  finish without the side effect instead of failing the run. An approval timeout is also fed back as a denial.
+- **Guardrails and budgets.** `maxTurns`, `maxToolCalls`, `maxTotalTokens`, `maxCostMicros`,
+  `maxIdenticalToolCalls` (loop detection), explicit tool allowlist, JSON-Schema validation of tool arguments, and
+  optional `outputSchema` validation of the final JSON answer (invalid answers are sent back for correction within
+  the turn budget). Budget/loop stops fail the step with `agent.budget_exceeded` / `agent.loop_stopped` events.
+- **Error feedback.** Tool exceptions, invalid arguments, unknown tools and human denials become `tool` messages
+  the model can react to; transient model-provider errors use the step's normal retry policy.
+- **Model SPI.** `ToolCallingModel` is a one-method interface: `MockAgentModel` (deterministic offline default) and
+  `OpenAiCompatibleToolCallingModel` (`weft.llm.provider=openai`, native function calling) ship in core. Supply
+  your own `ToolCallingModel` bean to use Spring AI, Anthropic, a local model, or a scripted eval model.
+- **Observability.** `weft.agent.*` counters/timers, `agent.*` run events (`agent.started`, `agent.turn`,
+  `agent.tool_call.*`, `agent.completed`, `agent.guardrail.triggered`), per-step `agent` view in the API
+  (`status`, `model`, `turns`, `toolCallCount`, token/cost usage, `transcript`, `toolCalls[]` with approvals), and
+  an agent timeline in the `/weft/` dashboard. `/api/stats` adds `agentSteps`, `agentTurns`, `agentToolCalls`,
+  `agentPendingToolApprovals`, `agentDeniedToolCalls`, token/cost totals.
+
+The engine does **not** let the model adapter own the loop: there is no hidden in-memory transcript, so restarting
+a worker (or routing an approval to another instance) resumes from PostgreSQL with the persisted idempotency keys.
+
 ### Approval policies
 
 `ApprovalConfig` gained optional policy fields (old definitions and stored snapshots keep working with single
@@ -243,26 +329,47 @@ Weft implements those mechanics in one repository, with no broker or external wo
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and [docs/INTERNALS.md](docs/INTERNALS.md) for the
 code-level walkthrough.
 
+```mermaid
+flowchart LR
+    subgraph App["Spring Boot app (any number of instances)"]
+        API["REST API + /weft/ dashboard"] --> RS["RunService / ApprovalService"]
+        W["WorkerLoop<br/>poll + leases + heartbeat + reaper"] --> LLM["LlmExecutor / HttpExecutor"]
+        W --> TE["ToolExecutor + @AgentTool<br/>(context-only or typed)"]
+        W --> ALE["AgentLoopExecutor<br/>durable tool-calling loop"]
+        ALE --> TCM["ToolCallingModel<br/>mock / OpenAI-compatible / custom"]
+        ALE --> TE
+        RS --> LIF["StepLifecycleService / AgentPersistenceService"]
+        ALE --> LIF
+    end
+    LIF -->|"fenced tx, lock order step_runs → runs"| DB[("PostgreSQL 16<br/>runs, step_runs, run_events,<br/>agent_state, agent_tool_calls,<br/>agent_tool_decisions")]
+    DB -->|"FOR UPDATE SKIP LOCKED"| W
+    API -->|"scrape /actuator/prometheus"| PROM["Prometheus"]
+    GRAF["Grafana (30 panels)"] --> PROM
+```
+
 ## What's inside
 
 | Capability | How |
 |---|---|
-| **Durable queue & state** | Flyway migrations in `weft-core` (`V1` engine schema, `V2` approval authorization); `runs`, `step_runs`, `step_attempts`, `run_events`, `approval_decisions`, `workflows`, plus demo `demo_refunds`. Claiming uses `FOR UPDATE SKIP LOCKED` against partial indexes. |
+| **Durable queue & state** | Flyway migrations in `weft-core` (`V1` engine schema, `V2` approval authorization, `V3` durable agent state); `runs`, `step_runs`, `step_attempts`, `run_events`, `approval_decisions`, `agent_state`, `agent_tool_calls`, `agent_tool_decisions`, `workflows`, plus demo `demo_refunds`. Claiming uses `FOR UPDATE SKIP LOCKED` against partial indexes. |
+| **Durable agent loop (`agent` step)** | Persisted, resumable tool-calling loop: transcript + usage in `agent_state`, each model-requested call in `agent_tool_calls` with idempotency key `<runId>:<stepKey>:<toolCallId>` before execution. Typed argument JSON Schema from `@ToolParam`; output schema validation; `maxTurns` / `maxToolCalls` / token / cost / loop-detection guardrails; tool errors, invalid arguments and human denials fed back to the model. Lease replay re-executes a `RUNNING` call with the same key (verified: 1 side effect for 2 invocations). |
+| **Dynamic tool-call approvals** | `toolApproval` policies reuse `ApprovalConfig` (roles, distinct-approver quorum, separation of duties, timeout) per tool or `"*"`; agents park in `WAITING_APPROVAL` mid-loop, decisions requeue the step, denials/timeouts become tool messages instead of failing the run. |
 | **At-least-once steps, crash recovery** | Leases with heartbeat. An expired lease is re-queued by a reaper; **attempt number + lease owner** fence out stale workers that wake up late. Verified with a two-instance integration test and a container killed mid-step. |
 | **Retries with exponential backoff + jitter** | Per-step policy (`maxAttempts`, `initialDelayMs`, `multiplier`, `maxDelayMs`); only transient errors retry. Delays are persisted as `scheduled_at`. |
 | **Durable human approval + policy** | `approval` steps park the run (`WAITING_APPROVAL`) with no lease/worker; eligible roles, quorum of distinct approvers, separation of duties, rejection veto, timeout, and per-vote audit (`approval_decisions`). |
 | **Operator retry of failed steps** | `POST /api/runs/{runId}/retry` (ADMIN) re-queues the `FAILED` step of a `FAILED` run with a fresh attempt budget while keeping the attempt counter (fencing token) and committed prior outputs; failed approval steps restart a fresh decision round. Records `step.retry_requested` and `weft_steps_manual_retries_total`. |
 | **Customizable operations dashboard** | Bundled at `/weft/` by the boot starter (static HTML/CSS/JS, zero dependencies, API-only): manage runs, approvals, retries, workflows, stats/extensions, audit/LLM usage; customize KPI cards (show/hide/reorder), panels, title, accent, density, refresh interval; works with Basic, JWT bearer, API key or open APIs. |
 | **Java workflow DSL** | `Workflow.named(...).step("key", s -> s.llm(...) / .http(...) / .approval(...).approvers(...).requiredApprovals(...).separationOfDuties(true) / .tool(...))` builds the same validated, snapshotted `WorkflowDefinition` as JSON. |
-| **Typed Java tools + AOP** | `@AgentTool` methods receive `StepContext` with typed `input(Class)` / `output(stepKey, Class)` conversion via Jackson records. `AgentToolAspect` adds `weft.tool_*` counters/timers and timing logs around the proxy call. |
+| **Typed Java tools + AOP** | `@AgentTool` methods receive either a `StepContext` (classic tools) or a typed record/POJO plus optional `StepContext` (agent tools); `ToolSchemaGenerator` emits JSON Schema and `ToolRegistry` stores name/description/schema/invoker. `AgentToolAspect` adds `weft.tool_*` counters/timers and timing logs around the proxy call. |
 | **Spring Security integration** | Optional `weft-spring-security-starter`: stateless Basic or OAuth2/JWT, JSON 401/403 envelopes, endpoint role gates, `PrincipalResolver`; approval roles/SoD are enforced inside `ApprovalService`, not just at the URL. |
 | **Idempotent side effects** | `StepContext.idempotencyKey()` is `<runId>:<stepKey>`, identical across retries. The demo refund tool enforces it with a Postgres primary-key ledger; the consumer app does the same for expense disbursement. |
 | **Idempotent run submission** | Optional `Idempotency-Key` on `POST /api/runs`, stored with a SHA-256 workflow+input fingerprint; duplicates return the original run (replays 200, conflicts 409), including concurrent duplicates. |
 | **Safe workflow expressions** | Conditions and templates use SpEL inside `SimpleEvaluationContext` + `MapAccessor` — no type references, constructors, or method calls. Definitions are validated strictly at registration. |
 | **Snapshotted workflow versions** | Each run stores the definition it started with; publishing a new version never changes an in-flight run. Java workflow beans are re-published on startup only when the definition changed. |
 | **Modern Java 21 / Spring** | Records for configs, inputs, outputs, approval votes, and API views; virtual threads for the web tier and step execution; `RestClient`; `JdbcClient` + `TransactionTemplate`; auto-configuration with conditional beans; `@DefaultValue` record binding; Spring AOP; `SmartInitializingSingleton`; Spring Security; Testcontainers; multi-module Maven. |
-| **Observability** | Request-id correlated logs; Micrometer counters/timers for runs, attempts, retries, lease expiries, approvals (requested, decisions, **votes**), LLM tokens/cost, and `@AgentTool` calls; provisioned 24-panel Grafana dashboard; health/readiness probes. |
+| **Observability** | Request-id correlated logs; Micrometer counters/timers for runs, attempts, retries, lease expiries, approvals (requested, decisions, **votes**), LLM tokens/cost, `@AgentTool` calls, and `weft.agent.*` (turns, tool calls/duration, tool-call approvals, guardrails, completions); per-step agent timeline in the API/dashboard; provisioned Grafana dashboard; health/readiness probes. |
 | **Audit trail** | Ordered `events[]`, per-attempt history, and per-step `approvalDecisions[]` (subject, roles at decision time, decision, comment, timestamp) through the API and dashboard. |
+| **Eval & live crash evidence** | 30-scenario end-to-end `support-agent` evaluation (`AgentEvalIT`, results in `loadtest/results/agent-eval.json`), protocol-level OpenAI adapter tests, and live kill/restart experiments D/E while the agent is parked mid-loop (`loadtest/agent-chaos.mjs`, results in `loadtest/results/agent-chaos-*.json`). |
 | **CI, releases & consumer proof** | GitHub Actions: `mvn verify` (unit + auto-config + Testcontainers integration + two-instance tests) and Docker image build; tag-triggered publishing to GitHub Packages; a separate expense-approval app consumes the starter artifacts. |
 | **Demo systems included** | A simulated CRM (optional transient 503s, optional latency) and an idempotent refunds service, so the demo runs offline. |
 | **No-dependency load & chaos tooling** | `loadtest/loadtest.mjs` and `loadtest/chaos.mjs` (Node 18+; Basic-auth aware), raw results committed under `loadtest/results/`. |
@@ -280,6 +387,13 @@ triage (LLM -> JSON risk/decision)
 
 `crash-probe` is a second Java workflow bean: one slow declarative `http` step (`slow_lookup`, 9 s simulated
 delay via the demo CRM) followed by an `llm` step; `loadtest/chaos.mjs` uses it for the mid-step kill experiment.
+
+`support-agent` is the durable agent workflow bean. One `agent` step calls typed tools `get_order` and
+`issue_refund_for_order`; the refund tool is gated by a two-person REVIEWER/FINANCE approval (never the requester),
+the final JSON answer is validated against an `outputSchema`, and a second `llm` step turns it into the customer
+reply. With the offline mock model the full loop is deterministic: submit as `requester`, wait for
+`WAITING_APPROVAL`, approve as `reviewer` and `finance`, and watch the step resume, issue exactly one refund and
+complete. Reject as `reviewer` instead and the run still completes with `status: "blocked"` and no refund.
 
 ## Measured results
 
@@ -325,16 +439,26 @@ SQL-simulated crash window, not a live kill between the remote call and commit. 
 
 ## Tests
 
-**123 tests in the weft reactor, 0 failures** (`./mvnw test`, ~45 s), plus **4 integration tests** in the separate
+**157 tests in the weft reactor, 0 failures** (`./mvnw test`), plus **4 integration tests** in the separate
 consumer app. Weft integration tests start a real PostgreSQL 16 container with Testcontainers (same
 `postgres:16-alpine` image as Compose); `MultiInstanceIT` starts **two complete application contexts** against one
 database, and `JwtSecurityIT` runs an embedded JWKS endpoint and real RS256 tokens through the OAuth2 resource
 server filter chain.
 
-- **`weft-core` (55 unit tests):**
+- **`weft-core` (72 unit tests):**
   - `WorkflowValidatorTest` (15): strict JSON schema, unknown fields, duplicate keys, step-type configs, retry
     bounds, template/condition validation, tool steps must reference a registered handler, approval-policy fields
     (role names, duplicates, limits, legacy defaults).
+  - `AgentWorkflowTest` (7): agent DSL build, strict JSON round trip, unknown-tool rejection, limits/budgets,
+    output-schema and per-tool approval-policy validation, legacy step behaviour unchanged.
+  - `ToolSchemaTest` (5): JSON Schema generation from records (required/optional, enums, arrays, numeric/string
+    bounds), validator violations (`anyOf`/`additionalProperties`/patterns), typed `ToolDefinition` registry and
+    context-only compatibility view.
+  - `MockAgentModelTest` (2): deterministic lookup -> refund -> structured JSON answer policy, ineligible lookup and
+    denied-refund feedback paths.
+  - `OpenAiCompatibleToolCallingModelTest` (3): OpenAI-compatible adapter against a local HTTP stub - native
+    `tools`/`tool_calls` encoding, assistant tool-call and `tool` message replay, final answer parsing with usage
+    fallback, retryable 5xx vs permanent 4xx `LlmException`, missing-key failure.
   - `ToolExecutorTest` (8): typed `StepContext` input/output conversion, JSON normalisation of records/scalars/
     null, retryability preserved from `ToolException`, unexpected exceptions and unknown tools fail permanently,
     registry duplicate/blank-name rejection.
@@ -343,12 +467,13 @@ server filter chain.
   - `ExpressionsTest` (7), `RetryPolicyTest` (5), `LlmExecutorTest` (5), `MockLlmProviderTest` (5),
     `WeftPropertiesTest` (2), `PrincipalTest` (3): SpEL sandbox, backoff math, JSON-code-fence handling, mock
     triage/reply/pricing, property defaults, role normalisation and subject validation.
-- **`weft-spring-boot-starter` (23 tests):**
+- **`weft-spring-boot-starter` (24 tests):**
   - `AgentToolAopTest` (3): `@AgentTool` calls go through the Spring proxy, `AgentToolAspect` records
     `weft.tool.invocations` / `weft.tool.duration` by tool + outcome, failures keep retryability, disabling AOP
     still runs tools without instrumentation.
-  - `AgentToolScannerTest` (4): method-name fallback, signature validation (exactly one `StepContext`), public/
-    non-final requirement for proxying, duplicate tool name rejection.
+  - `AgentToolScannerTest` (5): method-name fallback, legacy context-only signature, typed `(Args, StepContext)`
+    tools with generated schema and argument conversion, public/non-final requirement for proxying, duplicate tool
+    name rejection and clear invalid-signature errors.
   - `WeftAutoConfigurationTest` (6): all engine beans from a plain context, bound defaults, LLM provider selection
     (`mock` / `openai` / custom bean), user overrides, starting without any `MeterRegistry` bean (SimpleMeterRegistry
     fallback) with zero-event counters pre-registered, `weft.enabled=false` backs everything off.
@@ -361,8 +486,23 @@ server filter chain.
   - `WeftJwtAuthenticationConverterTest` (3): `roles`/`groups`/`scope`/`scp` claims become `ROLE_*` authorities;
     space-separated and array claims; preferred-username fallback.
   - `SecurityContextPrincipalResolverTest` (2): authenticated principal mapping, anonymous/missing → null.
-- **`weft-demo` (35 integration tests with real PostgreSQL):**
-  - `EngineIT` (11): drives the lifecycle directly — durable parking/resume with the real two-approver policy,
+- **`weft-demo` (51 integration tests with real PostgreSQL):**
+  - `AgentEngineIT` (13): deterministic durable-agent tests with a scripted `ToolCallingModel` and the worker
+    disabled - a `RUNNING` tool call reclaimed after lease expiry re-executes with the same idempotency key (2 tool
+    invocations, 1 ledger side effect), external approval parks/resumes, expired approval is fed back, `maxTurns`
+    plus manual retry resets the agent loop, identical-call loop detection, `maxToolCalls`, token and cost budgets,
+    invalid tool arguments and unknown tools fed back without execution, schema-invalid final answers corrected
+    within the turn budget, fatal invalid output and tool exceptions fed back to the model.
+  - `AgentIT` (2): full HTTP stack - `support-agent` parks on the dynamic tool-call approval (role gate for the
+    requester, `toolCallId` mismatch `409`, first vote stays `WAITING_APPROVAL`, idempotent replay / `409
+    ALREADY_DECIDED`, second approver resumes), then issues exactly one refund, returns the schema-validated JSON
+    answer and drafts the reply (events, agent timeline, `/api/stats` asserted); rejecting the tool call feeds the
+    denial back, completes the run with `status: blocked` and leaves the refund ledger empty.
+  - `AgentEvalIT` (1 test, **30 end-to-end scenarios**): deterministic evaluation over the real HTTP stack -
+    12 issued (two-person approval), 6 denied, 4 over-amount refund-tool 422s, 3 schema-invalid zero amounts,
+    5 unknown-order lookup failures; asserts outcomes, schema-valid output, tool-call states, reply step, and a
+    ledger count equal to the 12 issued refunds. Raw results: `loadtest/results/agent-eval.json`.
+  - `EngineIT` (11): drives the lifecycle directly - durable parking/resume with the real two-approver policy,
     rejection, lease expiry + **fencing** of a stale worker's late success/failure, final-attempt expiry failure,
     approval timeout, retryable vs non-retryable failure and backoff, workflow snapshot immutability, idempotency
     replay/conflict, concurrent duplicate submissions converging on one run.
@@ -470,6 +610,26 @@ schema, error codes, metrics, and environment variables are in [docs/API.md](doc
 
 ## Design decisions (short version)
 
+### Why not Temporal, Spring AI, or LangGraph?
+
+- **Temporal** is a mature general-purpose workflow platform; if you already run it, model agent steps as Temporal
+  activities/workflows. Weft is a smaller, embeddable alternative for Spring Boot + PostgreSQL teams that want no
+  extra cluster and want AI-specific state (tool calls, approvals, token/cost budgets, JSON-Schema-validated tools)
+  in the same database and schema as the workflow. The trade-off is a smaller ecosystem and no general-purpose
+  SDK/long-history engine.
+- **Spring AI** is the better choice for model/provider abstraction, chat memory and simple tool calling. Its tool
+  loop executes in memory within one call; weft persists every turn and tool call, fences workers across crashes,
+  and adds human-in-the-loop tool approvals and per-call idempotency around it. `ToolCallingModel` is deliberately
+  a one-round-trip seam, so a Spring AI adapter could plug in; the repo ships dependency-light mock and
+  OpenAI-compatible adapters to stay on Spring Boot 3.5 / Java 21.
+- **LangGraph** is strong for graph-oriented multi-agent orchestration in Python with checkpointers. Weft targets
+  JVM/Spring teams that want Java tools, Spring Security integration and PostgreSQL-native leasing instead of a
+  Python runtime; it is not a general graph DSL.
+- **Why a custom engine at all?** Building the lease/fencing/approval/agent loop with explicit SQL is the point of
+  this project: it makes every state transition inspectable and gives a concrete story about crash safety,
+  idempotency and human control. For a throwaway prototype, use Spring AI or a framework; for a durable production
+  agent step, the hard parts are the ones weft makes explicit.
+
 - **Framework-first, demo-second:** `weft-core` + `weft-spring-boot-starter` (+ optional
   `weft-spring-security-starter`) hold the reusable engine and integration; `weft-demo` and the separate
   `weft-expense-approval` app consume it. The starter registers everything through auto-configuration rather than
@@ -523,8 +683,14 @@ data shapes, extension recipes, debugging SQL) see [docs/INTERNALS.md](docs/INTE
 
 This is a focused framework + demo, not a platform. Things it deliberately does not do (and what I'd build next):
 
-- **Sequential steps only** — no parallel branches, loops, timers, or child workflows. Multi-level approvals are
-  sequential approval steps; quorum within one step is supported.
+- **Sequential steps only** - no parallel branches, loops, timers, or child workflows. Multi-level approvals are
+  sequential approval steps; quorum within one step is supported. Inside an `agent` step, model-requested tool
+  calls are executed sequentially in order (no parallel tool calls yet), and the loop is bounded by guardrails.
+- **Agent model adapters are intentionally narrow** - the only built-in tool-calling adapters are the offline
+  `MockAgentModel` and an OpenAI-compatible `/chat/completions` client; Anthropic native tool use, Spring AI,
+  MCP transports, RAG/vector tools, streaming and OpenTelemetry GenAI spans are extension points through the
+  `ToolCallingModel` bean, not shipped integrations. The agent loop runs in-process while a step is leased; there
+  is no separate agent server or per-token streaming.
 - **No user/role management or multi-tenancy** — identity comes from the host application (demo: in-memory HTTP
   Basic users; JWT/OIDC mode is available). There is no admin UI, tenant isolation, or RBAC beyond endpoint roles
   and approval-step policies.
@@ -544,8 +710,9 @@ This is a focused framework + demo, not a platform. Things it deliberately does 
   `FAILED` run, but there is no scheduled dead-letter queue, no automatic retry of rejections, and no way to
   re-drive an arbitrary step or edit context first. Retrying a failed approval step clears the prior round's
   decisions (its events stay in the audit log).
-- **LLM latency/cost are not benchmarked** — the mock is ~0 ms and token/cost numbers are estimates at
-  `gpt-4o-mini` list prices. A benchmark against a local OpenAI-compatible stub with injected latency is the next
+- **LLM latency/cost are not benchmarked** - the mock model is deterministic (~0 ms agent turns) and token/cost
+  numbers are estimates at `gpt-4o-mini` list prices. The OpenAI-compatible adapter is protocol-tested against a
+  local HTTP stub, not against a live provider; a real-LLM benchmark with latency/cost distributions is the next
   measurement.
 - **Scale is unproven** — multi-instance *correctness* is tested with two real contexts, but no multi-instance
   throughput or soak numbers exist; only one JVM was benchmarked. The definition snapshot also duplicates workflow
@@ -565,8 +732,11 @@ This is a focused framework + demo, not a platform. Things it deliberately does 
 ```
 pom.xml                         Maven parent (packaging pom), modules below
 .github/workflows/              ci.yml (verify + Testcontainers tests + Docker build), publish.yml (GitHub Packages)
-weft-core/                      engine + workflow model/DSL + approval authorization + tool SPI + Flyway V1/V2 (library jar)
+weft-core/                      engine + workflow model/DSL + approval authorization + tool SPI + agent loop + Flyway V1/V2/V3
   src/main/java/dev/weft/
+    agent/                      AgentLoopExecutor (durable tool-calling loop), AgentPersistenceService (fenced
+                                transcript/tool writes), AgentStateStore, AgentToolCallStore, AgentToolDecisionStore,
+                                ToolCallingModel SPI, MockAgentModel, OpenAiCompatibleToolCallingModel
     api/                        ApiException (int status, no spring-web dependency)
     auth/                       Principal (subject + normalised roles)
     common/                     JsonCodec (strict + typed conversion), RowSupport
@@ -580,8 +750,9 @@ weft-core/                      engine + workflow model/DSL + approval authoriza
     workflow/                   WorkflowDefinition/StepDefinition/configs, WorkflowValidator, WorkflowStore,
                                 WorkflowService
     workflow/dsl/               Workflow, StepBuilder — the Java DSL
-    tool/                       StepContext, StepHandler, ToolRegistry, ToolExecutor, ToolException
-  src/main/resources/db/migration/V1__init.sql, V2__approval_authorization.sql
+    tool/                       StepContext, StepHandler, ToolRegistry, ToolExecutor, ToolException, ToolDefinition,
+                                ToolParam, ToolSchemaGenerator, JsonSchemaValidator
+  src/main/resources/db/migration/V1__init.sql, V2__approval_authorization.sql, V3__agent_steps.sql
 weft-spring-boot-starter/       auto-configuration + optional HTTP API + @AgentTool AOP + ops dashboard (library jar)
   src/main/java/dev/weft/
     autoconfigure/              WeftAutoConfiguration, WeftWebAutoConfiguration, WeftAopAutoConfiguration,
@@ -602,15 +773,16 @@ weft-spring-security-starter/   optional Spring Security integration (library ja
 weft-demo/                      sample Spring Boot app built on both starters (executable jar)
   src/main/java/dev/weft/demo/
     WeftDemoApplication, DemoSecurityConfiguration (demo users)
-    WorkflowConfiguration       refund-triage (2-approver policy) and crash-probe as @Bean Workflow DSL definitions
-    tools/                      CrmTools, RefundTools (@AgentTool + RestClient), typed records, ToolNames
+    WorkflowConfiguration       refund-triage (2-approver policy), support-agent (durable agent) and crash-probe DSL beans
+    tools/                      CrmTools, RefundTools (context-only @AgentTool + RestClient), AgentTools (typed tools
+                                get_order / issue_refund_for_order), typed records, ToolNames
     DemoController, DemoData, DemoOrder, DemoRefundStore (contributes refundsInLedger to /api/stats)
   src/main/resources/           application.yml, logback-spring.xml, static/ demo dashboard (sign-in, vote progress, Ops console link)
-  src/test/java/dev/weft/       EngineIT, ApprovalAuthorizationIT, EndToEndIT, SecurityIT, JwtSecurityIT,
-                                ManualRetryIT, MultiInstanceIT, ApiKeySecurityIT + Testcontainers support
-loadtest/                       loadtest.mjs, chaos.mjs (Basic-auth aware), results/*.json (raw evidence)
-ops/                            prometheus.yml (HTTP Basic for the admin scrape), Grafana provisioning + 24-panel dashboard
-docs/                           ARCHITECTURE.md, INTERNALS.md, API.md, BENCHMARKS.md, screenshots/
+  src/test/java/dev/weft/       EngineIT, ApprovalAuthorizationIT, AgentEngineIT, AgentIT, AgentEvalIT, EndToEndIT,
+                                SecurityIT, JwtSecurityIT, ManualRetryIT, MultiInstanceIT, ApiKeySecurityIT + support
+loadtest/                       loadtest.mjs, chaos.mjs, agent-chaos.mjs (Basic-auth aware), results/*.json (raw evidence)
+ops/                            prometheus.yml (HTTP Basic for the admin scrape), Grafana provisioning + 30-panel dashboard
+docs/                           ARCHITECTURE.md, INTERNALS.md, API.md, BENCHMARKS.md, DEMO.md, screenshots/
 docker-compose.yml, Dockerfile, Makefile, .env.example, mvnw
 ```
 
@@ -626,7 +798,8 @@ levels, and has its own tests and README.
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module map, state machines, SQL, fencing, worker path, approval authorization, security architecture, Java DSL + `@AgentTool` execution, auto-configuration, decisions and limitations |
 | [docs/INTERNALS.md](docs/INTERNALS.md) | Code-level walkthrough: startup order, bean graph, request/worker paths, transaction and fencing protocol, approval decision internals, security filter chain, tool proxy/AOP mechanics, data shapes, extension recipes, debugging playbook, invariants |
 | [docs/API.md](docs/API.md) | Every endpoint, bundled `/weft/` dashboard, Java DSL/tool API, approval policy fields, Spring Security modes, workflow JSON schema, expressions, statuses, events, error codes, metrics, properties |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Method (including the Basic-auth performance note), raw results, crash experiments A/B/C, database footprint, caveats |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Method (including the Basic-auth performance note), raw results, crash experiments A/B/C/D/E (including the live agent-approval kill/restart), 30-scenario agent evaluation, database footprint, caveats |
+| [docs/DEMO.md](docs/DEMO.md) | 2-minute demo recording script (submit -> tool approval -> agent timeline -> denial path) and a short blog-post outline |
 
 ## License
 

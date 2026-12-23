@@ -502,6 +502,81 @@ engine metrics (`weft_step_duration_seconds{type="tool"}`) but not `weft_tool_*`
 
 ---
 
+## 6.1 Durable agent loop internals
+
+### Tables (V3__agent_steps.sql)
+
+- `agent_state(step_run_id PK -> step_runs ON DELETE CASCADE, status, model, turn_count, tool_call_count,
+  prompt_tokens, completion_tokens, cost_micros, pending_tool_call_id, transcript JSONB, final_output JSONB,
+  stop_reason, created_at, updated_at)`.
+- `agent_tool_calls(step_run_id, tool_call_id, sequence, idempotency_key UNIQUE, tool_name, arguments JSONB,
+  status, result JSONB, error, approval_prompt, approval_expires_at, approved_by, decided_at, started_at,
+  finished_at, duration_ms, created_at, updated_at, PK(step_run_id, tool_call_id), UNIQUE(step_run_id, sequence))`
+  plus a partial index on open statuses (`NEW`, `AWAITING_APPROVAL`, `APPROVED`, `RUNNING`).
+- `agent_tool_decisions(id, step_run_id, tool_call_id, subject, roles, decision, comment, decided_at,
+  UNIQUE(step_run_id, tool_call_id, subject), FK(step_run_id, tool_call_id) -> agent_tool_calls ON DELETE CASCADE)`.
+
+`StepStore.insert` gives `agent` steps (like `approval` steps) `maxAttempts = max(3, effectiveRetry.attempts())`.
+`StepStore.requeueAfterToolApproval` sets the step back to `QUEUED`, clears approval prompt/expiry/decision fields
+and raises `max_attempts` by `max(2, effectiveRetry.attempts())` so each dynamic approval or crash re-claim does
+not consume the model's error retry budget. `RunService.retryFailedStep` deletes `agent_tool_decisions`,
+`agent_tool_calls` and `agent_state` for a failed `agent` step before requeueing it.
+
+### Fenced write methods on `AgentPersistenceService`
+
+All methods open one `TransactionTemplate` transaction, lock `step_runs` (`lockOwned`) and require
+`status == RUNNING && lease_owner == workerId && attempt == claimed.attempt()` before touching agent tables.
+
+| Method | Writes |
+|---|---|
+| `bootstrap` | Creates `agent_state` with system/user messages if absent and appends `agent.started`; returns existing state+calls on resume. |
+| `recordAssistantTurn` | Appends the assistant message, increments turn/tool-call/usage counters, inserts each requested call row (`NEW`, unique idempotency key `<runId>:<stepKey>:<toolCallId>`, sequence = max+1) and emits `agent.tool_call.requested` + `agent.turn`. |
+| `markToolRunning` | `NEW`/`APPROVED`/`RUNNING` -> `RUNNING` (sets `started_at`), refuses terminal calls. |
+| `parkForToolApproval` | Locks `step_runs` then `runs`; sets call `AWAITING_APPROVAL` + prompt + expiry, `agent_state.status = WAITING_TOOL_APPROVAL` + pending call id, `step_runs` `WAITING_APPROVAL`, attempt `WAITING`, run `WAITING_APPROVAL`; emits `agent.tool_call.approval_requested`. |
+| `finishToolCall` | Commits call `SUCCEEDED`/`FAILED` with result/error/duration, appends the `tool` transcript message (once), clears `pending_tool_call_id`, emits `agent.tool_call.completed`/`failed` (+ `failed_fed_back` for failures). |
+| `appendToolResult` | Appends a `tool` error message for a call already marked `DENIED`/`EXPIRED`/`FAILED` outside the worker loop (approval denial or expiry), emits `denied_fed_back`/`expired_fed_back`/`failed_fed_back`. |
+| `recordOutputFeedback` | Appends a corrective `user` message for invalid final JSON/output, emits `agent.output_invalid`. |
+| `complete` | Marks `agent_state` `COMPLETED` with `final_output` + `stop_reason`, emits `agent.completed`; the caller then runs the normal fenced `StepLifecycleService.complete`. |
+| `recordGuardrail` | Marks `agent_state` `FAILED` with the reason, emits `agent.budget_exceeded` (`*_exceeded`) or `agent.loop_stopped` (`loop_detected`) or `agent.guardrail.triggered`, plus `agent.guardrail.triggered` for the specific ones; the caller then calls `lifecycle.fail(..., retryable=false)`. |
+
+### Loop invariants (`AgentLoopExecutor.execute`)
+
+1. The loop reloads `(state, calls)` after every mutation, so a crash between any two calls is invisible on resume.
+2. If `state.status == COMPLETED` the worker completes the step from `state.final_output` (heals a crash between
+   `persistence.complete` and `lifecycle.complete`); `FAILED` calls `lifecycle.fail` with `stop_reason`.
+3. Calls are processed in `sequence` order. A call that already has a `tool` message with its `toolCallId` in the
+   transcript is skipped. `DENIED`/`EXPIRED`/`FAILED` without a tool message are fed back via `appendToolResult`;
+   `AWAITING_APPROVAL` re-parks (safety); `NEW`, `APPROVED` and `RUNNING` go through `executeToolCall`.
+4. `executeToolCall`: allowlist lookup -> `JsonSchemaValidator.errors(tool.inputSchema, arguments)` -> if the call
+   is `NEW` and the tool has an approval policy, park (do not execute) -> `markToolRunning` -> `ToolExecutor`
+   with a `StepContext` carrying `toolCallId`/`toolName` (so `idempotencyKey()` = `<runId>:<stepKey>:<toolCallId>`)
+   -> `finishToolCall`. Unknown tools, schema violations and `ToolException`/runtime tool failures are marked
+   `FAILED` and returned to the model as tool messages, never as step failures.
+5. Before a model call: `turn_count >= maxTurns`, `tokens >= maxTotalTokens`, `cost_micros >= maxCostMicros`
+   trigger guardrails. After `recordAssistantTurn`: `tool_call_count > maxToolCalls`, `tokens > maxTotalTokens`,
+   `cost_micros > maxCostMicros` and identical-call loop detection (`same tool + JSON arguments` count
+   `> maxIdenticalToolCalls`) trigger guardrails.
+6. `sanitizeToolCalls` assigns unique ids to blank/duplicate model ids before persisting so `(step_run_id,
+   tool_call_id)` and the idempotency key remain valid; the assistant message is stored with the sanitized ids.
+7. Final answer without `expectJson`/`outputSchema` is stored as a string (`stopReason=final_answer`). With
+   `expectJson` it must parse as a JSON object (`json_output`) and pass `outputSchema` when present
+   (`schema_output`). Invalid output on a turn with budget left appends corrective user feedback and continues;
+   on the last allowed turn it raises the fatal `invalid_output` guardrail.
+8. Approval decisions never execute inside the worker: `ApprovalService.decideAgentToolCall` runs under the
+   existing `step_runs -> runs` locks, applies the tool's `ApprovalConfig` with the shared `authorize(...)`, marks
+   the call `APPROVED`/`DENIED`, closes the waiting attempt and requeues the step + run. `StepLifecycleService.
+   expireApprovals` handles `WAITING_APPROVAL` agent steps by marking the call `EXPIRED` and requeueing instead of
+   failing the run.
+
+### Read side and metrics
+
+`RunViewFactory` takes optional `AgentStateStore`, `AgentToolCallStore` and `AgentToolDecisionStore` (the old
+`(Clock)` constructor still works with null agent views). For `AGENT` steps it attaches `RunViews.AgentView` with
+state, usage, transcript and `AgentToolCallView[]` including per-call decisions. `StatsController` adds `agent*`
+aggregate fields. `WeftMetrics` owns `weft.agent.*` counters/timers (`agentTurn`, `agentToolCall`,
+`agentToolApproval`, `agentGuardrail`, `agentCompleted`); basic turn/tool/approval counters are pre-registered.
+
+---
 ## 7. LLM and HTTP executor internals
 
 ### `LlmExecutor.execute(definition, root)`
@@ -1132,23 +1207,45 @@ deadline check itself uses the database clock. `waitedMs` for the step duration 
 
 ### Add a tool
 
-1. Add a public method on a Spring bean (or `@Bean`-returned object), taking exactly one `StepContext`,
-   annotated `@AgentTool(name = "my_tool", description = "…")`.
-2. Return a record/POJO/scalar/map. Throw `new ToolException(msg, retryable)` for classified failures.
-3. Reference the name from a workflow: `.step("my_step", s -> s.retry(3, 200, 2.0, 1000).tool("my_tool"))`.
+1. Add a public method on a Spring bean (or `@Bean`-returned object), annotated
+   `@AgentTool(name = "my_tool", description = "...")`.
+   - **Classic tool / run-input tool:** parameters `(StepContext ctx)`; referenced from a `tool` step.
+   - **Typed agent tool:** parameters `(Args args)` or `(Args args, StepContext ctx)` where `Args` is a concrete
+     record/POJO. Use `@ToolParam(description=..., required=..., minLength=..., maxLength=..., pattern=...,
+     minimum=..., maximum=...)` on components/fields for schema metadata; `ToolSchemaGenerator` emits the schema
+     into `ToolDefinition` and `AgentLoopExecutor` validates model arguments against it.
+2. Return a record/POJO/scalar/map. Throw `new ToolException(msg, retryable)` for classified failures. In agent
+   tool calls, `ctx.idempotencyKey()` is `<runId>:<stepKey>:<toolCallId>` (stable across crash replays); in classic
+   tool steps it remains `<runId>:<stepKey>`.
+3. Reference the name from a workflow:
+   - classic: `.step("my_step", s -> s.retry(3, 200, 2.0, 1000).tool("my_tool"))`
+   - agent: `.step("resolve", s -> s.agent(a -> a.system("...").prompt("...").tools("my_tool")...))`
 4. Reuse a shared constant (demo: `ToolNames`) for both the annotation and the workflow to avoid name drift.
-5. Tests: call `ToolRegistry.find(name)` handlers via an `ApplicationContextRunner` or `@SpringBootTest`, or test
-   the bean directly; the starter's `AgentToolAopTest`/`AgentToolScannerTest` show both.
+5. Tests: call `ToolRegistry.findDefinition(name).invoke(ctx, args)` (typed) or `find(name)` (context-only), or
+   test the bean directly; the starter's `AgentToolAopTest`/`AgentToolScannerTest` show both.
 
-Alternatively, call `toolRegistry.register("name", ctx -> result)` from a `@PostConstruct`, `CommandLineRunner`, or
-test setup. Programmatic handlers are not proxied/instrumented by `AgentToolAspect`.
+Alternatively, call `toolRegistry.register("name", ctx -> result)` for context-only handlers or
+`toolRegistry.register(new ToolDefinition(name, description, schema, true, invoker))` for typed handlers from a
+`@PostConstruct`, `CommandLineRunner`, or test setup. Programmatic handlers are not proxied/instrumented by
+`AgentToolAspect`.
+
+### Add a tool-calling model adapter
+
+Implement `dev.weft.agent.ToolCallingModel` (one method: `AgentModelResponse complete(AgentModelRequest)`) and expose
+it as a `@Bean`; `WeftAutoConfiguration`'s `MockAgentModel`/`OpenAiCompatibleToolCallingModel` back off via
+`@ConditionalOnMissingBean`. Adapters only do one round trip: encode `AgentMessage`s and the `ToolDefinition`s
+(name, description, `inputSchema`) for the provider, return an assistant `AgentMessage` (with `ToolCall`s when the
+model requested tools) and token/cost usage. Do not run tools or loops inside the adapter - durability, approvals
+and budgets belong to `AgentLoopExecutor`. `MockAgentModel` is the reference for deterministic evals/scripted
+scenarios; `AgentEngineIT.ScriptedModel` is a test-side queue of responses.
 
 ### Replace an auto-configured bean
 
 Define a bean of the same type (or `stepExecutor` by name) in the application. Because user configuration is
 processed before auto-configuration, `@ConditionalOnMissingBean` sees it and the starter's bean backs off.
 Common choices: `Clock` (frozen clock for tests), `JsonCodec`, `ToolRegistry`, `LlmProvider` (custom provider),
-`HttpClient`, `WorkerLoop`, `RunService`, `TaskScheduler`, `PrincipalResolver` (custom identity), or
+`ToolCallingModel` (custom agent model adapter), `AgentLoopExecutor`/`AgentPersistenceService` (custom agent
+semantics), `HttpClient`, `WorkerLoop`, `RunService`, `TaskScheduler`, `PrincipalResolver` (custom identity), or
 `SecurityFilterChain` (in a security-starter app; your chain replaces the endpoint rules). In tests,
 `ApplicationContextRunner` + `AutoConfigurations.of(WeftAutoConfiguration.class)` (or
 `WeftSecurityAutoConfiguration.class`) reproduces the same back-off.
@@ -1160,10 +1257,11 @@ starter's `StatsController` collects all such beans; no change to starter code i
 
 ### Add a migration
 
-Add `weft-core/src/main/resources/db/migration/V3__<name>.sql`. Never edit `V1__init.sql` or
-`V2__approval_authorization.sql` after they have been applied anywhere — Flyway checksum validation fails on the
-next start. Demo integration tests share one Testcontainers database for the JVM, so any new tables that tests
-touch must be added to the `TRUNCATE` in `AbstractEngineIT`/`AbstractEndToEndIT` (or isolated with unique data).
+Add `weft-core/src/main/resources/db/migration/V4__<name>.sql`. Never edit `V1__init.sql`,
+`V2__approval_authorization.sql` or `V3__agent_steps.sql` after they have been applied anywhere - Flyway checksum
+validation fails on the next start. Demo integration tests share one Testcontainers database for the JVM, so any
+new tables that tests touch must be added to the `TRUNCATE` in `AbstractEngineIT`/`AbstractEndToEndIT` (or isolated
+with unique data; agent tables cascade from `step_runs`).
 Flyway runs automatically from the starter's Flyway dependencies; `spring.flyway.locations` defaults to
 `classpath:db/migration`. Note the consumer app uses a different schema/database (`db/expense`) and finds weft's
 migrations via the starter; keep migrations additive for existing databases.
@@ -1198,8 +1296,10 @@ needed, and expose an env mapping in the demo's `application.yml` if it should b
 - **Self-invocation bypasses AOP.** Calling `this.otherTool(ctx)` from inside the same bean does not go through
   the proxy and records no `weft_tool_*` metrics. Invoke tools through the workflow/registry, or move the method
   to another bean.
-- **Tool methods must be public, non-static, non-final** and take one `StepContext`. Anything else fails startup
-  in `AgentToolScanner.validate` — by design, because Spring's proxy-based AOP cannot reliably intercept it.
+- **Tool methods must be public, non-static, non-final** and take either one `StepContext`, one typed argument
+  object, or `(typed argument object, StepContext)`. Anything else fails startup in `AgentToolScanner.validate` -
+  by design, because Spring's proxy-based AOP cannot reliably intercept it. Scalar/String/Collection/Map/array
+  parameters are rejected as typed argument objects; wrap them in a record/POJO.
 - **Lazy beans are not scanned.** `AgentToolScanner` skips bean definitions with `lazyInit=true`. Make tool beans
   eager.
 - **Changing a step key changes the idempotency key.** `StepContext.idempotencyKey()` and the JSON expression
