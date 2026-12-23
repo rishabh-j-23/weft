@@ -69,6 +69,45 @@ class AgentWorkflowTest {
     }
 
     @Test
+    void agentProfilesMergeWithInlineOverrides() {
+        AgentConfig profile = AgentConfig.builder()
+                .model("base-model").system("profile system").tools("get_order")
+                .maxTurns(6).maxToolCalls(4).temperature(0.2)
+                .toolApproval("get_order", new ApprovalConfig("Approve lookup?", 60))
+                .build();
+        AgentConfig inline = AgentConfig.builder().profile("support-profile")
+                .prompt("Inline prompt {{ input.orderId }}").maxTurns(3).build();
+        AgentConfig merged = AgentConfig.merge(inline, profile);
+        assertThat(merged.profile()).isNull();
+        assertThat(merged.model()).isEqualTo("base-model");
+        assertThat(merged.system()).isEqualTo("profile system");
+        assertThat(merged.prompt()).isEqualTo("Inline prompt {{ input.orderId }}");
+        assertThat(merged.toolsOrEmpty()).containsExactly("get_order");
+        assertThat(merged.maxTurnsOrDefault()).isEqualTo(3);
+        assertThat(merged.maxToolCallsOrDefault()).isEqualTo(4);
+        assertThat(merged.temperatureOrDefault()).isEqualTo(0.2);
+        assertThat(merged.approvalFor("get_order")).isNotNull();
+        // Lists/maps are replaced as a whole when set inline.
+        AgentConfig override = AgentConfig.merge(AgentConfig.builder().prompt("p").tools("issue_refund").build(), profile);
+        assertThat(override.toolsOrEmpty()).containsExactly("issue_refund");
+        assertThat(override.toolApprovalsOrEmpty()).containsKey("get_order");
+        // Unconfigured builder fields stay null so they can inherit from a profile.
+        AgentConfig bare = AgentConfig.builder().prompt("only prompt").build();
+        assertThat(bare.tools()).isNull();
+        assertThat(bare.toolApprovals()).isNull();
+        assertThat(bare.expectJson()).isNull();
+    }
+
+    @Test
+    void agentProfileNamesAreValidated() {
+        WorkflowValidator validator = new WorkflowValidator(new Expressions(json));
+        assertInvalid(agent(validAgent().profile("Bad Name")), ".agent.profile must match", validator);
+        assertInvalid(agent(validAgent().profile("  ")), ".agent.profile must match", validator);
+        assertThatCode(() -> validator.validate(agent(validAgent().profile("refund-policy"))))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
     void wildcardToolApprovalAppliesToEveryTool() {
         AgentConfig config = validAgent().toolApproval("*", new ApprovalConfig("Approve?", 60)).build();
         assertThat(config.approvalFor("get_order").timeoutOrDefault()).isEqualTo(60);

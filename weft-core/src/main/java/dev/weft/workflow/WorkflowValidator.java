@@ -22,6 +22,7 @@ public class WorkflowValidator {
     private static final Pattern HEADER = Pattern.compile("[A-Za-z0-9-]{1,64}");
     private static final Pattern APPROVAL_ROLE = Pattern.compile("[A-Za-z][A-Za-z0-9_-]{0,47}");
     private static final Pattern TOOL_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9_.-]{0,63}");
+    private static final Pattern PROFILE_NAME = Pattern.compile("[a-z0-9][a-z0-9-]{1,63}");
     private static final Set<String> METHODS = Set.of("GET", "POST", "PUT", "PATCH", "DELETE");
 
     private final Expressions expressions;
@@ -225,6 +226,10 @@ public class WorkflowValidator {
         AgentConfig agent = step.agent();
         if (agent == null) {
             fail(where + ".agent configuration is required for an agent step");
+        }
+        if (agent.profile() != null
+                && (agent.profile().isBlank() || !PROFILE_NAME.matcher(agent.profile().trim()).matches())) {
+            fail(where + ".agent.profile must match " + PROFILE_NAME.pattern());
         }
         if (agent.prompt() == null || agent.prompt().isBlank()) {
             fail(where + ".agent.prompt is required");

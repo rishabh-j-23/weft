@@ -198,6 +198,14 @@ public final class StepBuilder {
         return this;
     }
 
+    /**
+     * Agent step whose configuration comes from a reusable {@code agent_profiles} entry
+     * (merged and snapshotted by {@code WorkflowService} at registration time).
+     */
+    public StepBuilder agentProfile(String profile) {
+        return agent(AgentConfig.builder().profile(profile).build());
+    }
+
     public StepBuilder agent(String system, String prompt, String... tools) {
         return agent(AgentConfig.builder().system(system).prompt(prompt).tools(tools).build());
     }
