@@ -1,5 +1,6 @@
 package dev.weft.engine;
 
+import dev.weft.agent.AgentLoopExecutor;
 import dev.weft.common.JsonCodec;
 import dev.weft.config.WeftProperties;
 import dev.weft.executor.HttpExecutor;
@@ -52,6 +53,7 @@ public class WorkerLoop {
     private final LlmExecutor llmExecutor;
     private final HttpExecutor httpExecutor;
     private final ToolExecutor toolExecutor;
+    private final AgentLoopExecutor agentExecutor;
     private final Expressions expressions;
     private final JsonCodec json;
     private final ExecutorService stepExecutor;
@@ -59,9 +61,21 @@ public class WorkerLoop {
     private final Set<UUID> inFlight = ConcurrentHashMap.newKeySet();
     private final String workerId = "worker-" + UUID.randomUUID().toString().substring(0, 8);
 
+    /**
+     * Backwards-compatible constructor for embeds/tests without an agent executor; an
+     * {@code agent} step claimed by such a worker fails with a clear error.
+     */
     public WorkerLoop(WeftProperties properties, StepLifecycleService lifecycle, RunStore runs, StepStore steps,
                       LlmExecutor llmExecutor, HttpExecutor httpExecutor, ToolExecutor toolExecutor,
                       Expressions expressions, JsonCodec json, ExecutorService stepExecutor) {
+        this(properties, lifecycle, runs, steps, llmExecutor, httpExecutor, toolExecutor, null, expressions, json,
+                stepExecutor);
+    }
+
+    public WorkerLoop(WeftProperties properties, StepLifecycleService lifecycle, RunStore runs, StepStore steps,
+                      LlmExecutor llmExecutor, HttpExecutor httpExecutor, ToolExecutor toolExecutor,
+                      AgentLoopExecutor agentExecutor, Expressions expressions, JsonCodec json,
+                      ExecutorService stepExecutor) {
         this.properties = properties;
         this.lifecycle = lifecycle;
         this.runs = runs;
@@ -69,6 +83,7 @@ public class WorkerLoop {
         this.llmExecutor = llmExecutor;
         this.httpExecutor = httpExecutor;
         this.toolExecutor = toolExecutor;
+        this.agentExecutor = agentExecutor;
         this.expressions = expressions;
         this.json = json;
         this.stepExecutor = stepExecutor;
@@ -142,6 +157,7 @@ public class WorkerLoop {
                 case HTTP -> executeHttp(step, definition, root, startedNanos);
                 case APPROVAL -> parkApproval(step, definition, root, startedNanos);
                 case TOOL -> executeTool(step, definition, run, startedNanos);
+                case AGENT -> executeAgent(step, definition, run, root, startedNanos);
             }
         } catch (Throwable unexpected) {
             log.error("Unexpected worker error on step {}; treating as a non-retryable failure", step.id(), unexpected);
@@ -200,6 +216,20 @@ public class WorkerLoop {
         } catch (RuntimeException e) {
             log.error("Tool step {} crashed unexpectedly", step.id(), e);
             failSafely(step, "Unexpected tool step error: " + Advancer.rootMessage(e), false, elapsedMs(startedNanos));
+        }
+    }
+
+    private void executeAgent(StepRow step, StepDefinition definition, RunRow run, Map<String, Object> root,
+                              long startedNanos) {
+        if (agentExecutor == null) {
+            failSafely(step, "No AgentLoopExecutor is configured for this worker", false, elapsedMs(startedNanos));
+            return;
+        }
+        try {
+            agentExecutor.execute(step, definition, root, run, workerId);
+        } catch (RuntimeException e) {
+            log.error("Agent step {} crashed unexpectedly", step.id(), e);
+            failSafely(step, "Unexpected agent step error: " + Advancer.rootMessage(e), false, elapsedMs(startedNanos));
         }
     }
 

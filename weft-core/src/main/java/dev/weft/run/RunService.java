@@ -2,6 +2,8 @@ package dev.weft.run;
 
 import static dev.weft.engine.Advancer.payload;
 
+import dev.weft.agent.AgentStateStore;
+import dev.weft.agent.AgentToolCallStore;
 import dev.weft.api.ApiException;
 import dev.weft.common.JsonCodec;
 import dev.weft.engine.Advancer;
@@ -39,10 +41,23 @@ public class RunService {
     private final WeftMetrics metrics;
     private final JsonCodec json;
     private final TransactionTemplate tx;
+    private final AgentStateStore agentStates;
+    private final AgentToolCallStore agentToolCalls;
 
+    /**
+     * Backwards-compatible constructor for callers without agent stores; manual retry of
+     * an agent step then fails with a clear conflict instead of leaving stale rows.
+     */
     public RunService(RunStore runs, StepStore steps, AttemptStore attempts, EventStore events,
                       WorkflowStore workflows, RunViewFactory views, ApprovalDecisionStore decisions,
                       Advancer advancer, WeftMetrics metrics, JsonCodec json, TransactionTemplate tx) {
+        this(runs, steps, attempts, events, workflows, views, decisions, advancer, metrics, json, tx, null, null);
+    }
+
+    public RunService(RunStore runs, StepStore steps, AttemptStore attempts, EventStore events,
+                      WorkflowStore workflows, RunViewFactory views, ApprovalDecisionStore decisions,
+                      Advancer advancer, WeftMetrics metrics, JsonCodec json, TransactionTemplate tx,
+                      AgentStateStore agentStates, AgentToolCallStore agentToolCalls) {
         this.runs = runs;
         this.steps = steps;
         this.attempts = attempts;
@@ -54,6 +69,8 @@ public class RunService {
         this.metrics = metrics;
         this.json = json;
         this.tx = tx;
+        this.agentStates = agentStates;
+        this.agentToolCalls = agentToolCalls;
     }
 
     public record CreateResult(RunDetail run, boolean replayed) {
@@ -159,6 +176,14 @@ public class RunService {
 
         if (definition.type() == StepType.APPROVAL) {
             decisions.deleteByStepId(failed.id());
+        }
+        if (definition.type() == StepType.AGENT && agentStates != null && agentToolCalls != null) {
+            // A failed agent step may have stopped on a guardrail (maxTurns, loop detection,
+            // invalid output) or an expired lease, so retrying starts a fresh durable loop.
+            // Prior decisions/calls stay visible in run_events for audit, exactly like an
+            // approval step's cleared votes.
+            agentToolCalls.deleteByStepId(failed.id());
+            agentStates.deleteByStepId(failed.id());
         }
         steps.requeueAfterManualRetry(failed.id(), newMaxAttempts);
         runs.markRetrying(runId, failed.stepIndex());

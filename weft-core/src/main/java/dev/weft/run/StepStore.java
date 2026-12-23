@@ -33,7 +33,9 @@ public class StepStore {
         // Approval steps do not run user code, but a worker can still crash between
         // claiming the step and persisting the WAITING_APPROVAL state. Keep a few
         // claim attempts so that tiny window is recoverable without user retries.
-        int maxAttempts = definition.type() == StepType.APPROVAL
+        // Agent steps get the same floor: a step can be re-claimed after each dynamic
+        // tool-call approval or crash without consuming the model's error retry budget.
+        int maxAttempts = definition.type() == StepType.APPROVAL || definition.type() == StepType.AGENT
                 ? Math.max(3, definition.effectiveRetry().attempts())
                 : definition.effectiveRetry().attempts();
         return jdbc.sql("""
@@ -149,6 +151,26 @@ public class StepStore {
                         """)
                 .params(json.write(output == null ? java.util.Map.of() : output), durationMs, llmModel,
                         promptTokens, completionTokens, costMicros, stepId)
+                .update();
+    }
+
+    /**
+     * Re-queues an agent step after a dynamic tool-call approval was approved, rejected
+     * or expired. The agent's transcript and tool-call rows stay intact; only the step's
+     * approval-parking fields are cleared and the claim budget is extended so the next
+     * worker can resume the loop.
+     */
+    public void requeueAfterToolApproval(UUID stepId, int maxAttempts) {
+        jdbc.sql("""
+                        UPDATE step_runs
+                           SET status = 'QUEUED', scheduled_at = now(), max_attempts = ?,
+                               lease_owner = NULL, lease_expires_at = NULL,
+                               approval_prompt = NULL, approval_expires_at = NULL,
+                               approved_by = NULL, decided_at = NULL,
+                               error = NULL, updated_at = now()
+                         WHERE id = ?
+                        """)
+                .params(maxAttempts, stepId)
                 .update();
     }
 

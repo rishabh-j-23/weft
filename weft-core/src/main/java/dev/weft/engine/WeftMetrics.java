@@ -54,6 +54,15 @@ public class WeftMetrics {
         for (String decision : List.of("approved", "rejected", "expired")) {
             Counter.builder("weft.approvals.decisions").tag("decision", decision).register(registry);
         }
+        for (String outcome : List.of("final", "tools")) {
+            Counter.builder("weft.agent.turns").tag("outcome", outcome).register(registry);
+        }
+        for (String outcome : List.of("requested", "approved", "rejected", "expired")) {
+            Counter.builder("weft.agent.tool.approvals").tag("outcome", outcome).register(registry);
+        }
+        for (String outcome : List.of("succeeded", "failed")) {
+            Counter.builder("weft.agent.tool.calls").tag("tool", "none").tag("outcome", outcome).register(registry);
+        }
     }
 
     public void runCreated(String workflow) {
@@ -119,6 +128,54 @@ public class WeftMetrics {
                 .tag("decision", decision)
                 .register(registry)
                 .record(Duration.ofMillis(Math.max(0, waitMs)));
+    }
+
+    /**
+     * One durable agent model turn. {@code outcome} is {@code "tools"} when the model
+     * requested tool calls and {@code "final"} when it produced a final answer.
+     */
+    public void agentTurn(String outcome) {
+        Counter.builder("weft.agent.turns").tag("outcome", outcome).register(registry).increment();
+    }
+
+    /**
+     * One executed agent tool call (successful or failed), with a latency timer so the
+     * dashboard can show per-tool p50/p95 independently of the AOP tool metric.
+     */
+    public void agentToolCall(String tool, String outcome, long durationMs) {
+        String safeTool = tool == null ? "unknown" : tool;
+        Counter.builder("weft.agent.tool.calls").tag("tool", safeTool).tag("outcome", outcome)
+                .register(registry).increment();
+        Timer.builder("weft.agent.tool.duration")
+                .description("Duration of a durable agent tool call, including failure/denial paths")
+                .publishPercentileHistogram()
+                .tag("tool", safeTool)
+                .tag("outcome", outcome)
+                .register(registry)
+                .record(Duration.ofMillis(Math.max(0, durationMs)));
+    }
+
+    /**
+     * Lifecycle of dynamic per-tool-call approvals: requested, approved, rejected, expired.
+     */
+    public void agentToolApproval(String outcome) {
+        Counter.builder("weft.agent.tool.approvals").tag("outcome", outcome).register(registry).increment();
+    }
+
+    /**
+     * A guardrail or budget stopped the agent: max_turns_exceeded, max_tool_calls_exceeded,
+     * token_budget_exceeded, cost_budget_exceeded, loop_detected, invalid_output.
+     */
+    public void agentGuardrail(String reason) {
+        Counter.builder("weft.agent.guardrails").tag("reason", reason == null ? "unknown" : reason)
+                .register(registry).increment();
+    }
+
+    public void agentCompleted(String stopReason, int turns, int toolCalls) {
+        Counter.builder("weft.agent.steps.completed").tag("stopReason", stopReason == null ? "unknown" : stopReason)
+                .register(registry).increment();
+        Counter.builder("weft.agent.step.turns").register(registry).increment(turns);
+        Counter.builder("weft.agent.step.tool_calls").register(registry).increment(toolCalls);
     }
 
     public void llmUsage(String model, int promptTokens, int completionTokens, long costMicros) {

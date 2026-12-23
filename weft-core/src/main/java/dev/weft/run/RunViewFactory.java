@@ -1,6 +1,15 @@
 package dev.weft.run;
 
+import dev.weft.agent.AgentState;
+import dev.weft.agent.AgentStateStore;
+import dev.weft.agent.AgentToolCall;
+import dev.weft.agent.AgentToolCallStore;
+import dev.weft.agent.AgentToolDecision;
+import dev.weft.agent.AgentToolDecisionStore;
 import dev.weft.run.ApprovalDecisionStore.Decision;
+import dev.weft.run.RunViews.AgentToolCallView;
+import dev.weft.run.RunViews.AgentToolDecisionView;
+import dev.weft.run.RunViews.AgentView;
 import dev.weft.run.RunViews.ApprovalDecisionView;
 import dev.weft.run.RunViews.AttemptDetail;
 import dev.weft.run.RunViews.EventDetail;
@@ -26,9 +35,24 @@ import java.util.UUID;
 public class RunViewFactory {
 
     private final Clock clock;
+    private final AgentStateStore agentStates;
+    private final AgentToolCallStore agentToolCalls;
+    private final AgentToolDecisionStore agentToolDecisions;
 
+    /**
+     * Backwards-compatible constructor without agent views; {@code AGENT} steps then
+     * render with a null {@code agent} field.
+     */
     public RunViewFactory(Clock clock) {
+        this(clock, null, null, null);
+    }
+
+    public RunViewFactory(Clock clock, AgentStateStore agentStates, AgentToolCallStore agentToolCalls,
+                          AgentToolDecisionStore agentToolDecisions) {
         this.clock = clock;
+        this.agentStates = agentStates;
+        this.agentToolCalls = agentToolCalls;
+        this.agentToolDecisions = agentToolDecisions;
     }
 
     public RunDetail detail(RunRow run, List<StepRow> steps, List<AttemptRow> attempts, List<EventRow> events,
@@ -71,6 +95,7 @@ public class RunViewFactory {
                 separationOfDuties = policy != null && policy.separationOfDutiesEnabled();
                 approvalTimeoutSeconds = policy == null ? 3600 : policy.timeoutOrDefault();
             }
+            AgentView agent = step.type() == StepType.AGENT ? agentView(step.id()) : null;
             stepDetails.add(new StepDetail(
                     step.id(), step.stepKey(), name, step.stepIndex(), step.type(), step.status(),
                     step.attempt(), step.maxAttempts(), step.scheduledAt(), step.startedAt(), step.finishedAt(),
@@ -78,7 +103,8 @@ public class RunViewFactory {
                     step.approvedBy(), step.decidedAt(), approvalsRequired, approverRoles, separationOfDuties,
                     approvalTimeoutSeconds, llm,
                     decisionsByStep.getOrDefault(step.id(), List.of()),
-                    attemptsByStep.getOrDefault(step.id(), List.of())));
+                    attemptsByStep.getOrDefault(step.id(), List.of()),
+                    agent));
         }
 
         List<EventDetail> eventDetails = events.stream()
@@ -93,5 +119,35 @@ public class RunViewFactory {
                 run.id(), run.workflowName(), run.workflowVersion(), run.status(), run.createdBy(), run.input(),
                 run.error(), run.createdAt(), run.startedAt(), run.finishedAt(), durationMs, stepDetails,
                 eventDetails);
+    }
+
+    private AgentView agentView(UUID stepRunId) {
+        if (agentStates == null || agentToolCalls == null) {
+            return null;
+        }
+        AgentState state = agentStates.find(stepRunId).orElse(null);
+        if (state == null) {
+            return null;
+        }
+        Map<String, List<AgentToolDecisionView>> decisionsByCall = new LinkedHashMap<>();
+        if (agentToolDecisions != null) {
+            for (AgentToolDecision decision : agentToolDecisions.findByStepId(stepRunId)) {
+                decisionsByCall.computeIfAbsent(decision.toolCallId(), key -> new ArrayList<>())
+                        .add(new AgentToolDecisionView(decision.subject(), decision.roles(), decision.decision(),
+                                decision.comment(), decision.decidedAt()));
+            }
+        }
+        List<AgentToolCallView> toolCalls = new ArrayList<>();
+        for (AgentToolCall call : agentToolCalls.findByStepId(stepRunId)) {
+            toolCalls.add(new AgentToolCallView(
+                    call.toolCallId(), call.sequence(), call.idempotencyKey(), call.toolName(), call.arguments(),
+                    call.status(), call.result(), call.error(), call.approvalPrompt(), call.approvalExpiresAt(),
+                    call.approvedBy(), call.decidedAt(), call.startedAt(), call.finishedAt(), call.durationMs(),
+                    decisionsByCall.getOrDefault(call.toolCallId(), List.of())));
+        }
+        return new AgentView(
+                state.status(), state.model(), state.turnCount(), state.toolCallCount(), state.promptTokens(),
+                state.completionTokens(), state.costMicros(), state.pendingToolCallId(), state.stopReason(),
+                state.finalOutput(), state.transcript(), toolCalls);
     }
 }

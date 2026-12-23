@@ -2,6 +2,10 @@ package dev.weft.engine;
 
 import static dev.weft.engine.Advancer.payload;
 
+import dev.weft.agent.AgentState;
+import dev.weft.agent.AgentStateStore;
+import dev.weft.agent.AgentToolCall;
+import dev.weft.agent.AgentToolCallStore;
 import dev.weft.config.WeftProperties;
 import dev.weft.run.AttemptStore;
 import dev.weft.run.EventStore;
@@ -42,10 +46,23 @@ public class StepLifecycleService {
     private final TransactionTemplate tx;
     private final WeftProperties properties;
     private final Clock clock;
+    private final AgentToolCallStore agentToolCalls;
+    private final AgentStateStore agentStates;
 
+    /**
+     * Backwards-compatible constructor for callers without agent stores. Expired agent
+     * tool-call approvals then fall back to the classic fail-the-run behaviour.
+     */
     public StepLifecycleService(RunStore runs, StepStore steps, AttemptStore attempts, EventStore events,
                                 Advancer advancer, WeftMetrics metrics, TransactionTemplate tx,
                                 WeftProperties properties, Clock clock) {
+        this(runs, steps, attempts, events, advancer, metrics, tx, properties, clock, null, null);
+    }
+
+    public StepLifecycleService(RunStore runs, StepStore steps, AttemptStore attempts, EventStore events,
+                                Advancer advancer, WeftMetrics metrics, TransactionTemplate tx,
+                                WeftProperties properties, Clock clock, AgentToolCallStore agentToolCalls,
+                                AgentStateStore agentStates) {
         this.runs = runs;
         this.steps = steps;
         this.attempts = attempts;
@@ -55,6 +72,8 @@ public class StepLifecycleService {
         this.tx = tx;
         this.properties = properties;
         this.clock = clock;
+        this.agentToolCalls = agentToolCalls;
+        this.agentStates = agentStates;
     }
 
     /**
@@ -245,6 +264,11 @@ public class StepLifecycleService {
                 if (run == null) {
                     continue;
                 }
+                if (step.type() == dev.weft.workflow.StepType.AGENT
+                        && agentToolCalls != null && agentStates != null) {
+                    expireAgentToolApproval(step, run);
+                    continue;
+                }
                 long waitedMs = elapsed(step.startedAt());
                 String error = "Approval timed out after " + elapsedSeconds(step.startedAt()) + "s";
                 attempts.finishOpen(step.id(), step.attempt(), AttemptStore.EXPIRED, error);
@@ -262,6 +286,56 @@ public class StepLifecycleService {
             return expired.size();
         });
         return expiredCount == null ? 0 : expiredCount;
+    }
+
+    /**
+     * Expires a pending agent tool-call approval. Unlike step-level approvals, a timeout
+     * does not fail the run: the tool call is marked EXPIRED, the agent step is requeued,
+     * and the next worker feeds the timeout back to the model as a tool error so it can
+     * finish without the side effect.
+     */
+    private void expireAgentToolApproval(StepRow step, RunRow run) {
+        AgentState state = agentStates.find(step.id()).orElse(null);
+        String callId = state == null ? null : state.pendingToolCallId();
+        AgentToolCall call = callId == null ? null
+                : agentToolCalls.findPendingForUpdate(step.id(), callId).orElse(null);
+        long waitedMs = elapsed(step.startedAt());
+        if (call == null || !AgentToolCall.AWAITING_APPROVAL.equals(call.status())) {
+            // No resolvable pending call: fall back to the classic timeout failure so the
+            // run cannot stay parked forever.
+            String error = "Approval timed out after " + elapsedSeconds(step.startedAt()) + "s";
+            attempts.finishOpen(step.id(), step.attempt(), AttemptStore.EXPIRED, error);
+            steps.expireApproval(step.id(), error, waitedMs);
+            runs.markFailed(run.id(), "Step '" + step.stepKey() + "' failed: " + error);
+            events.append(run.id(), "approval.expired", payload(
+                    "step", step.stepKey(), "attempt", step.attempt(), "waitedMs", waitedMs));
+            events.append(run.id(), "run.failed", payload("step", step.stepKey(), "error", error));
+            metrics.approvalDecided("expired", waitedMs);
+            metrics.runFinished(run.workflowName(), RunStatus.FAILED);
+            return;
+        }
+        String error = "Approval for tool call '" + call.toolName() + "' timed out after "
+                + elapsedSeconds(step.startedAt()) + "s";
+        agentToolCalls.markExpired(step.id(), call.toolCallId(), error);
+        agentStates.setRunning(step.id(), call.toolCallId());
+        attempts.finishOpen(step.id(), step.attempt(), AttemptStore.EXPIRED, error);
+        StepDefinition definition = definitionOf(run, step);
+        int nextMaxAttempts = (int) Math.min(Integer.MAX_VALUE,
+                (long) step.attempt() + Math.max(2, definition.effectiveRetry().attempts()));
+        steps.requeueAfterToolApproval(step.id(), nextMaxAttempts);
+        runs.markRunning(run.id(), run.context(), step.stepIndex());
+        events.append(run.id(), "agent.tool_call.approval_expired", payload(
+                "step", step.stepKey(),
+                "index", step.stepIndex(),
+                "toolCallId", call.toolCallId(),
+                "tool", call.toolName(),
+                "idempotencyKey", call.idempotencyKey(),
+                "waitedMs", waitedMs,
+                "error", error));
+        metrics.approvalDecided("expired", waitedMs);
+        metrics.agentToolApproval("expired");
+        log.info("Run {} agent step {} tool call {}/{} approval expired after {} ms; step requeued",
+                run.id(), step.stepKey(), call.toolName(), call.toolCallId(), waitedMs);
     }
 
     private boolean owns(StepRow step, String workerId, int claimedAttempt) {
